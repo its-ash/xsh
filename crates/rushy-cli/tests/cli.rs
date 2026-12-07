@@ -70,6 +70,15 @@ fn echo_pipe_wc_counts_six_bytes() -> TestResult {
 }
 
 #[test]
+fn quoted_pipe_stage_filters_instead_of_running_command() -> TestResult {
+    let e = Env::new()?;
+    let o = e.run(&["-c", r#"printf 'foo\nNode.js\nbar\n' | "node""#])?;
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o), "Node.js\n");
+    Ok(())
+}
+
+#[test]
 fn exit_trap_runs_at_the_end_of_c_and_scripts() -> TestResult {
     let e = Env::new()?;
     let o = e.run(&["-c", "trap 'echo bye $?' EXIT; echo hi; false"])?;

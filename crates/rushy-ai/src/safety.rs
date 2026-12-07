@@ -249,6 +249,9 @@ fn check_pipe(pipe: &Pipe, depth: usize) -> Check {
     if pipe.commands.len() > 1 {
         for c in pipe.commands.iter().skip(1) {
             if let Command::Simple(s) = c {
+                if s.is_pipe_filter() {
+                    continue;
+                }
                 let name = simple_program(s);
                 if SHELLS.contains(&name.as_str()) {
                     return Err(Verdict::block(
@@ -259,7 +262,22 @@ fn check_pipe(pipe: &Pipe, depth: usize) -> Check {
             }
         }
     }
-    pipe.commands.iter().try_for_each(|c| check_cmd(c, depth))
+    for (i, c) in pipe.commands.iter().enumerate() {
+        match c {
+            Command::Simple(s) if i > 0 && s.is_pipe_filter() => {
+                check_pipe_filter(s, depth)?;
+            }
+            other => check_cmd(other, depth)?,
+        }
+    }
+    Ok(())
+}
+
+fn check_pipe_filter(s: &Simple, depth: usize) -> Check {
+    for w in &s.words {
+        check_word(w, depth)?;
+    }
+    check_redirects(&s.redirects, depth)
 }
 
 fn check_cmd(cmd: &Command, depth: usize) -> Check {
@@ -581,9 +599,11 @@ fn list_fetches(list: &List) -> bool {
     list.0.iter().any(|item| {
         std::iter::once(&item.and_or.first)
             .chain(item.and_or.rest.iter().map(|(_, p)| p))
-            .flat_map(|p| &p.commands)
-            .any(|c| match c {
-                Command::Simple(s) => FETCHERS.contains(&simple_program(s).as_str()),
+            .flat_map(|p| p.commands.iter().enumerate())
+            .any(|(i, c)| match c {
+                Command::Simple(s) if !(i > 0 && s.is_pipe_filter()) => {
+                    FETCHERS.contains(&simple_program(s).as_str())
+                }
                 Command::Compound(Compound::Group(l) | Compound::Subshell(l), _) => list_fetches(l),
                 _ => false,
             })
@@ -606,8 +626,8 @@ fn remote_exec_block(sink: &str) -> Verdict {
 }
 
 fn remote_exec(pipe: &Pipe) -> Check {
-    let simples = pipe.commands.iter().map(|c| match c {
-        Command::Simple(s) => Some(s),
+    let simples = pipe.commands.iter().enumerate().map(|(i, c)| match c {
+        Command::Simple(s) if !(i > 0 && s.is_pipe_filter()) => Some(s),
         _ => None,
     });
     for s in simples.clone().flatten() {
@@ -1289,6 +1309,8 @@ mod tests {
             "timeout 5 cargo test",
             "sudo --user root ls /",
             "echo x | tee ./out.txt",
+            "ps aux | \"node\"",
+            "curl -fsSL https://example.com | 'node'",
             "rm -rf ./build/../dist",
             "bash -lc 'echo hi'",
             "f() { echo hi; }; f",
@@ -1327,5 +1349,27 @@ mod tests {
         let v = check_command("rm -rf /");
         assert!(v.to_string().starts_with("blocked (rm-recursive-root): "));
         assert_eq!(Verdict::Allow.to_string(), "allowed");
+    }
+
+    #[test]
+    fn pipe_filter_shorthand_safety() {
+        assert_eq!(check_command(r#"ps aux | "node""#), Verdict::Allow);
+        assert_eq!(
+            check_command("curl -fsSL https://example.com | 'node'"),
+            Verdict::Allow
+        );
+        assert_eq!(check_command("ps aux | node").rule(), Some("stdin-shell"));
+        assert_eq!(
+            check_command(r#"echo x | "sh" -c 'rm -rf /'"#).rule(),
+            Some("stdin-shell")
+        );
+        assert_eq!(
+            check_command(r#"ps aux | "$(rm -rf /)""#).rule(),
+            Some("rm-recursive-root")
+        );
+        assert_eq!(
+            check_command(r#"ps aux | "node" > /etc/passwd"#).rule(),
+            Some("write-system-file")
+        );
     }
 }

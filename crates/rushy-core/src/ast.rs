@@ -64,6 +64,15 @@ pub struct Simple {
     pub redirects: Vec<Redir>,
 }
 
+impl Simple {
+    /// Whether this stage is a quoted-string pipe filter shorthand (a single
+    /// wholly quoted word with no leading assignments, as in `ps aux | "node"`).
+    #[must_use]
+    pub fn is_pipe_filter(&self) -> bool {
+        self.assigns.is_empty() && self.words.len() == 1 && self.words[0].is_quoted_string()
+    }
+}
+
 /// A `NAME=value` or `NAME+=value` assignment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assign {
@@ -200,6 +209,10 @@ pub enum RedirOp {
 pub struct Word {
     /// Segments in source order.
     pub segs: Vec<Seg>,
+    /// Whether the entire word was written inside `'...'`, `"..."`, `$'...'`,
+    /// or `$"..."` quotes (with no unquoted or backslash-escaped parts outside
+    /// quotes).
+    pub quoted_string: bool,
 }
 
 impl Word {
@@ -229,12 +242,19 @@ impl Word {
         })
     }
 
+    /// Whether the entire word was written inside string quotes.
+    #[must_use]
+    pub const fn is_quoted_string(&self) -> bool {
+        self.quoted_string
+    }
+
     pub(crate) fn lit(text: &str, quoted: bool) -> Self {
         Self {
             segs: vec![Seg::Lit {
                 text: text.to_owned(),
                 quoted,
             }],
+            quoted_string: false,
         }
     }
 }

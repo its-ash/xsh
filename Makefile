@@ -1,7 +1,8 @@
 .PHONY: run build install uninstall deploy theme test
 
-LLM_URL ?= http://127.0.0.1:9694/v1
-LLM_MODEL ?= router/auto
+TAP ?= ../homebrew-tap
+LLM_URL ?= http://127.0.0.1:9694/v1/chat/completions
+LLM_MODEL ?= router/text
 APP_DIR ?= /Applications
 BIN_DIR ?= /usr/local/bin
 
@@ -37,7 +38,7 @@ test:
 	cargo build --release -q -p rushy-cli
 	RUNS="$(or $(RUNS),5)" WARMUP="$(or $(WARMUP),1)" bench/run.sh $(BENCH)
 
-# Bumps the version, runs `make build`, commits with a message from the local
-# model at LLM_URL, pushes to main, and creates a GitHub release with gh.
+# Auto-bumps patch version if tag exists, tests, builds, commits, pushes main + tag,
+# creates the GitHub release, and updates the Homebrew tap cask.
 deploy:
-	VERSION="$(VERSION)" LLM_URL="$(LLM_URL)" LLM_MODEL="$(LLM_MODEL)" sh scripts/deploy.sh
+	VERSION="$(VERSION)" TAP="$(TAP)" LLM_URL="$(LLM_URL)" LLM_MODEL="$(LLM_MODEL)" bash scripts/deploy.sh

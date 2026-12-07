@@ -738,3 +738,47 @@ async fn string_concat_and_append_fast_paths() -> TestResult {
     assert_eq!(sh.state().var("r"), Some("x"));
     Ok(())
 }
+
+#[tokio::test]
+async fn quoted_pipe_stage_filters_lines() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut sh = shell(dir.path());
+    let o = out(
+        &mut sh,
+        dir.path(),
+        r#"
+printf 'alpha\nNode.js\n[ERROR] --watch\nbeta\n' | "node"
+printf 'alpha\nNode.js\n[ERROR] --watch\nbeta\n' | '[error]'
+printf 'alpha\nNode.js\n[ERROR] --watch\nbeta\n' | "--watch"
+printf 'node 8080\nnode 3000\npython 8080\n' | "node" | "8080"
+pat=beta; printf 'alpha\nbeta\n' | "$pat"
+printf 'a\nb\na2\n' | "a" | wc -l | tr -d ' '
+printf 'a\n' | "z"; echo "miss=$?"
+printf 'a\n' | "A" >/dev/null; echo "hit=$?"
+printf 'hi\n' | \cat
+printf 'hi\n' | "tr" a-z A-Z
+printf 'hi\n' | FOO=1 "cat"
+"echo" first
+"#,
+    )
+    .await?;
+    assert_eq!(
+        o,
+        "Node.js\n\
+         [ERROR] --watch\n\
+         [ERROR] --watch\n\
+         node 8080\n\
+         beta\n\
+         2\n\
+         miss=1\n\
+         hit=0\n\
+         hi\n\
+         HI\n\
+         hi\n\
+         first\n"
+    );
+    sh.run_line(r#"printf 'one\ntwo\n' | "two" > hit.txt"#)
+        .await?;
+    assert_eq!(read(dir.path(), "hit.txt").await?, "two\n");
+    Ok(())
+}

@@ -1,68 +1,86 @@
-#!/bin/sh
-# Builds the app with `make build`, commits with a message from a local model,
-# pushes to main, and publishes a GitHub release with the gh CLI. The release
-# holds a DMG for people (the website links to it) and a .tar.gz that the app
-# reads to update itself. GitHub Pages serves index.html from main.
+#!/usr/bin/env bash
+# Builds the release app, commits with a message from the local LLM (with fallback),
+# pushes main + tag atomically, publishes a GitHub release (DMG + updater tar.gz),
+# and updates the Homebrew tap cask.
 #
-# Usage: make deploy [VERSION=1.2.3] [LLM_URL=...] [LLM_MODEL=...]
-# VERSION defaults to the next patch version.
-set -eu
+# Usage: make deploy [VERSION=1.2.3] [LLM_URL=...] [LLM_MODEL=...] [TAP=...]
+set -euo pipefail
 
 REPO="its-ash/xsh"
-LLM_URL="${LLM_URL:-http://127.0.0.1:9694/v1}"
-LLM_MODEL="${LLM_MODEL:-router/auto}"
-
+CASK="xsh"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+TAP="${TAP:-$ROOT/../homebrew-tap}"
+LLM_URL="${LLM_URL:-http://127.0.0.1:9694/v1/chat/completions}"
+LLM_MODEL="${LLM_MODEL:-router/text}"
+EXPLICIT_VERSION="${VERSION:-}"
+
 die() {
-    echo "deploy: $*" >&2
-    exit 1
+  echo "deploy: $*" >&2
+  exit 1
 }
 
-for tool in git gh make curl shasum tar hdiutil; do
-    command -v "$tool" > /dev/null || die "$tool is not installed"
+for tool in git gh make curl python3 shasum tar hdiutil cargo; do
+  command -v "$tool" >/dev/null || die "$tool is not installed"
 done
 
-# --- Checks that change nothing.
-git rev-parse --is-inside-work-tree > /dev/null 2>&1 \
-    || die "this folder is not a git repository. Run: git init -b main"
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+  || die "this folder is not a git repository. Run: git init -b main"
 url="$(git config --get remote.origin.url || true)"
 case "$url" in
-    *"$REPO" | *"$REPO".git) ;;
-    *) die "the remote 'origin' must be $REPO (it is '$url'). Run: git remote add origin https://github.com/$REPO.git" ;;
+  *"$REPO" | *"$REPO".git) ;;
+  *) die "the remote 'origin' must be $REPO (it is '$url')" ;;
 esac
-gh auth status > /dev/null 2>&1 || die "GitHub CLI has no login. Run: gh auth login"
-curl -fsS -m 5 "$LLM_URL/models" > /dev/null || die "no model answers at $LLM_URL"
+gh auth status >/dev/null 2>&1 || die "GitHub CLI has no login. Run: gh auth login"
+[[ -d "$TAP/.git" && -x "$TAP/scripts/release.sh" ]] || die "homebrew-tap not found at $TAP"
 
-branch="$(git symbolic-ref --short HEAD 2> /dev/null || true)"
-[ "$branch" = main ] || die "check out main first (you are on '${branch:-a detached HEAD}')"
+git checkout main
+
+tag_exists() {
+  local v="$1"
+  git rev-parse -q --verify "refs/tags/v$v" >/dev/null 2>&1 && return 0
+  git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null 2>&1 && return 0
+  return 1
+}
 
 current="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
-version="${VERSION:-$(echo "$current" | awk -F. '{ printf "%d.%d.%d", $1, $2, $3 + 1 }')}"
-echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die "bad version: $version"
-tag="v$version"
-! git rev-parse -q --verify "refs/tags/$tag" > /dev/null || die "tag $tag already exists"
+[[ -n "$current" ]] || die "could not read version from Cargo.toml"
 
-# --- Until the commit, a failure puts the version files back.
+if [[ -n "$EXPLICIT_VERSION" ]]; then
+  [[ "$EXPLICIT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "bad VERSION: $EXPLICIT_VERSION"
+  ! tag_exists "$EXPLICIT_VERSION" || die "tag v$EXPLICIT_VERSION already exists"
+  version="$EXPLICIT_VERSION"
+else
+  version="$current"
+  while tag_exists "$version"; do
+    version="$(echo "$version" | awk -F. '{ printf "%d.%d.%d", $1, $2, $3 + 1 }')"
+  done
+fi
+tag="v$version"
+
+# Until the commit, a failure restores Cargo.toml and Cargo.lock.
 work="$(mktemp -d)"
 committed=0
 cp Cargo.toml Cargo.lock "$work/"
 cleanup() {
-    if [ "$committed" = 0 ]; then
-        git reset -q 2> /dev/null || true
-        cp "$work/Cargo.toml" "$work/Cargo.lock" "$ROOT/"
-        echo "deploy: stopped; nothing was pushed" >&2
-    fi
-    rm -rf "$work"
+  if [[ "$committed" -eq 0 ]]; then
+    git reset -q 2>/dev/null || true
+    cp "$work/Cargo.toml" "$work/Cargo.lock" "$ROOT/"
+    echo "deploy: stopped; nothing was pushed" >&2
+  fi
+  rm -rf "$work"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# The app's Info.plist takes its version from Cargo.toml, and the updater
-# checks that it matches the release tag.
-awk -v v="$version" '!done && /^version = / { print "version = \"" v "\""; done = 1; next } { print }' \
+if [[ "$version" != "$current" ]]; then
+  awk -v v="$version" '!done && /^version = / { print "version = \"" v "\""; done = 1; next } { print }' \
     "$work/Cargo.toml" > Cargo.toml
+  echo "deploy: bumped version $current -> $version"
+else
+  echo "deploy: version $version"
+fi
 
 echo "deploy: verify formatting, clippy, and tests"
 cargo fmt --check || die "cargo fmt --check failed"
@@ -97,33 +115,54 @@ hdiutil create -quiet -volname "xsh $version" -srcfolder "$vol" -fs HFS+ -format
 
 git add -A
 secrets="$(git diff --cached --name-only | grep -Ei '(^|/)(\.env(\..*)?|.*\.(pem|key|p12)|id_rsa|id_ed25519)$' || true)"
-[ -z "$secrets" ] || die "these staged files can hold secrets: $secrets"
+[[ -z "$secrets" ]] || die "these staged files can hold secrets: $secrets"
 
-echo "deploy: ask $LLM_MODEL at $LLM_URL for the commit message"
-message="$(
-    { git diff --cached --stat; git diff --cached -- . ':(exclude)Cargo.lock'; } \
-        | target/xsh.app/Contents/MacOS/xsh app commit-message --endpoint "$LLM_URL" --model "$LLM_MODEL"
-)"
-[ -n "$message" ] || die "the model gave no commit message"
+endpoint="${LLM_URL%/}"
+[[ "$endpoint" == */chat/completions ]] || endpoint="$endpoint/chat/completions"
+
+echo "deploy: generating commit message"
+message="$(git diff --cached -- . ':(exclude)Cargo.lock' | python3 -c '
+import json, sys, urllib.request
+diff = sys.stdin.read()[:12000]
+if not diff.strip():
+    sys.exit(0)
+payload = {
+    "model": sys.argv[2],
+    "temperature": 0.2,
+    "messages": [
+        {"role": "system", "content": "Generate one concise conventional commit message for the git diff. Output ONLY the commit message, no quotes, no markdown, no explanation."},
+        {"role": "user", "content": diff},
+    ],
+}
+req = urllib.request.Request(sys.argv[1], data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=30) as resp:
+    text = json.loads(resp.read())["choices"][0]["message"]["content"].strip()
+for line in text.splitlines():
+    line = line.strip().strip("\"\x27`")
+    if line and not line.startswith("```"):
+        print(line)
+        break
+' "$endpoint" "$LLM_MODEL" 2>/dev/null || true)"
+message="${message:-chore: release $tag}"
 echo "deploy: $message"
 
-git commit -q -m "$message"
+git diff --cached --quiet || git commit -q -m "$message"
 git tag -a "$tag" -m "$tag"
 committed=1
 
 git push --atomic origin main "$tag" \
-    || die "the push failed. Commit and tag $tag are local. Fix the cause, then run: git push --atomic origin main $tag"
+  || die "the push failed. Commit and tag $tag are local. Fix the cause, then run: git push --atomic origin main $tag"
 gh release create "$tag" "$dist"/* --repo "$REPO" --title "$tag" --generate-notes --verify-tag \
-    || die "the release failed. The push is done. Run: gh release create $tag $dist/* --repo $REPO --title $tag --generate-notes --verify-tag"
+  || die "the release failed. The push is done. Run: gh release create $tag $dist/* --repo $REPO --title $tag --generate-notes --verify-tag"
 echo "deploy: published $tag"
 
-# GitHub Pages serves index.html from the root of main. Turn it on once.
-if ! gh api "repos/$REPO/pages" > /dev/null 2>&1; then
-    if gh api -X POST "repos/$REPO/pages" -f 'source[branch]=main' -f 'source[path]=/' > /dev/null 2>&1; then
-        echo "deploy: turned on GitHub Pages for main"
-    else
-        echo "deploy: could not turn on GitHub Pages. Do it in Settings > Pages (branch main, folder /)" >&2
-    fi
-fi
-owner="${REPO%%/*}"
-echo "deploy: website https://$owner.github.io/${REPO#*/}/"
+(
+  cd "$TAP"
+  git pull --ff-only -q
+  scripts/release.sh "$CASK" "$version" "$dist/$name.dmg"
+  git add "Casks/$CASK.rb"
+  git diff --cached --quiet || git commit -m "$CASK $version"
+  git push origin main
+)
+
+echo "deploy: updated homebrew-tap ($CASK $version)"

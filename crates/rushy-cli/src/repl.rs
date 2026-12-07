@@ -902,6 +902,44 @@ fn token_len(text: &str) -> usize {
     text.len()
 }
 
+/// Whether `tok` is wholly enclosed in string quotes (`'...'`, `"..."`,
+/// `$'...'`, `$"..."`), including an unclosed quote being typed.
+fn is_quoted_string_tok(tok: &str) -> bool {
+    let mut chars = tok.chars().peekable();
+    let mut had_quote = false;
+    while let Some(c) = chars.next() {
+        let q = match c {
+            '\'' | '"' => c,
+            '$' if matches!(chars.peek(), Some('\'' | '"')) => {
+                let Some(next) = chars.next() else {
+                    return false;
+                };
+                next
+            }
+            _ => return false,
+        };
+        had_quote = true;
+        while let Some(n) = chars.next() {
+            if q == '"' && n == '\\' {
+                let _ = chars.next();
+            } else if n == q {
+                break;
+            }
+        }
+    }
+    had_quote
+}
+
+/// Whether `tail` (already trimmed of leading whitespace) ends the current
+/// pipeline stage or starts a redirection.
+fn stage_ends_or_redirs(tail: &str) -> bool {
+    if tail.is_empty() || tail.starts_with(['|', '&', ';', '<', '>', ')', '#', '\n']) {
+        return true;
+    }
+    let rest = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.len() < tail.len() && rest.starts_with(['<', '>'])
+}
+
 /// Colors the line: commands (known, built-in, or unknown), keywords, flags,
 /// strings, variables, operators, comments, and existing paths.
 struct ShellHighlighter {
@@ -957,6 +995,7 @@ impl Highlighter for ShellHighlighter {
         };
         let c = &data.colors;
         let mut cmd_next = true;
+        let mut after_pipe = false;
         let mut name_next = false;
         let mut at_start = true;
         let mut rest = line;
@@ -979,23 +1018,34 @@ impl Highlighter for ShellHighlighter {
                 at_start = false;
                 if is_operator(tok) || tok == "(" || tok == ")" {
                     style = c.operator;
+                    after_pipe = matches!(tok, "|" | "|&");
                     cmd_next = tok != ")";
                 } else if name_next {
                     // The loop variable of `for NAME` or the word of `case WORD`.
                     name_next = false;
                     cmd_next = false;
+                    after_pipe = false;
                     style = c.var;
                 } else if !cmd_next && matches!(tok, "in" | "do") {
                     style = c.keyword;
                     cmd_next = tok == "do";
+                    after_pipe = false;
                 } else if cmd_next {
-                    if highlight::is_keyword(tok) {
+                    let tail = rest[len..].trim_start();
+                    if after_pipe && is_quoted_string_tok(tok) && stage_ends_or_redirs(tail) {
+                        cmd_next = false;
+                        after_pipe = false;
+                        style = c.string;
+                    } else if highlight::is_keyword(tok) {
+                        after_pipe = false;
                         style = c.keyword;
                         name_next = matches!(tok, "for" | "case" | "select");
                     } else if is_assignment(tok) {
+                        after_pipe = false;
                         style = c.var;
                     } else {
                         cmd_next = false;
+                        after_pipe = false;
                         style = if data.builtins.contains(tok) {
                             c.builtin
                         } else if Self::known(&data, tok) {
@@ -1700,6 +1750,58 @@ mod tests {
             let expect = if wn == 0 { Style::new() } else { s(wn) };
             assert_eq!(*style, expect, "{text}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn highlights_pipe_filter_shorthand_as_string() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut data = comp(&["ps", "wc", "grep"], dir.path());
+        let s = |n: u8| Style::new().fg(nu_ansi_term::Color::Fixed(n));
+        data.colors = highlight::Colors {
+            command: s(1),
+            builtin: s(2),
+            unknown: s(3),
+            flag: s(4),
+            string: s(5),
+            var: s(6),
+            operator: s(7),
+            keyword: s(8),
+            comment: s(9),
+            path: s(10),
+        };
+        let h = ShellHighlighter {
+            data: Arc::new(RwLock::new(data)),
+            home: None,
+        };
+        let tokens = |line: &str| -> Vec<(String, Style)> {
+            h.highlight(line, 0)
+                .buffer
+                .into_iter()
+                .filter(|(_, t)| !t.trim().is_empty())
+                .map(|(st, t)| (t, st))
+                .collect()
+        };
+        assert_eq!(
+            tokens(r#"ps aux | "node" | '8080' > out"#),
+            vec![
+                ("ps".into(), s(1)),
+                ("aux".into(), Style::new()),
+                ("|".into(), s(7)),
+                ("\"node\"".into(), s(5)),
+                ("|".into(), s(7)),
+                ("'8080'".into(), s(5)),
+                (">".into(), s(7)),
+                ("out".into(), s(3)),
+            ]
+        );
+        // Quoted command with arguments stays in command position, not a filter.
+        assert_eq!(
+            tokens(r#"ps aux | "grep" -i x"#)[3],
+            ("\"grep\"".into(), s(3))
+        );
+        // Quoted first stage is not a pipe filter.
+        assert_eq!(tokens(r#""node""#)[0], ("\"node\"".into(), s(3)));
         Ok(())
     }
 

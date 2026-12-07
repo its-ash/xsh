@@ -1034,6 +1034,7 @@ impl<'a> Parser<'a> {
                     } else {
                         Seg::ProcIn(body)
                     }],
+                    quoted_string: false,
                 });
                 continue;
             }
@@ -1213,6 +1214,8 @@ impl<'a> Parser<'a> {
     /// Reads one word up to an unquoted metacharacter.
     fn word(&mut self) -> Result<crate::ast::Word> {
         let mut segs = Vec::new();
+        let mut quoted_string = true;
+        let mut had_quote = false;
         if self.peek() == Some('~') {
             let mut user = String::new();
             let mut i = self.pos + 1;
@@ -1227,6 +1230,7 @@ impl<'a> Parser<'a> {
             if self.s.get(i).is_none_or(|c| *c == '/' || is_meta(*c)) {
                 self.pos = i;
                 segs.push(Seg::Tilde((!user.is_empty()).then_some(user)));
+                quoted_string = false;
             }
         }
         while let Some(c) = self.peek() {
@@ -1235,22 +1239,47 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             match c {
-                '\\' => match self.bump() {
-                    Some('\n') => {}
-                    Some(n) => push_lit(&mut segs, n, true),
-                    None => return Err(Error::Incomplete),
-                },
-                '\'' => self.single(&mut segs)?,
-                '"' => self.double(&mut segs)?,
-                '$' => self.dollar(&mut segs, false)?,
-                '`' => self.backtick(&mut segs, false)?,
-                _ => push_lit(&mut segs, c, false),
+                '\\' => {
+                    quoted_string = false;
+                    match self.bump() {
+                        Some('\n') => {}
+                        Some(n) => push_lit(&mut segs, n, true),
+                        None => return Err(Error::Incomplete),
+                    }
+                }
+                '\'' => {
+                    had_quote = true;
+                    self.single(&mut segs)?;
+                }
+                '"' => {
+                    had_quote = true;
+                    self.double(&mut segs)?;
+                }
+                '$' => {
+                    if matches!(self.peek(), Some('\'' | '"')) {
+                        had_quote = true;
+                    } else {
+                        quoted_string = false;
+                    }
+                    self.dollar(&mut segs, false)?;
+                }
+                '`' => {
+                    quoted_string = false;
+                    self.backtick(&mut segs, false)?;
+                }
+                _ => {
+                    quoted_string = false;
+                    push_lit(&mut segs, c, false);
+                }
             }
         }
         if segs.is_empty() {
             return Err(Error::Parse(format!("unexpected `{}`", self.token_text())));
         }
-        Ok(crate::ast::Word { segs })
+        Ok(crate::ast::Word {
+            segs,
+            quoted_string: quoted_string && had_quote,
+        })
     }
 
     fn single(&mut self, segs: &mut Vec<Seg>) -> Result<()> {
@@ -1579,7 +1608,10 @@ impl<'a> Parser<'a> {
                 _ => push_lit(&mut segs, c, quoted),
             }
         }
-        Ok(crate::ast::Word { segs })
+        Ok(crate::ast::Word {
+            segs,
+            quoted_string: false,
+        })
     }
 }
 
@@ -1617,7 +1649,10 @@ fn assignment(w: &crate::ast::Word) -> Option<Assign> {
     Some(Assign {
         name: name.to_owned(),
         append,
-        value: crate::ast::Word { segs },
+        value: crate::ast::Word {
+            segs,
+            quoted_string: false,
+        },
     })
 }
 
@@ -1671,7 +1706,10 @@ fn scan_text(
             quoted: true,
         });
     }
-    Ok(crate::ast::Word { segs })
+    Ok(crate::ast::Word {
+        segs,
+        quoted_string: false,
+    })
 }
 
 #[cfg(test)]

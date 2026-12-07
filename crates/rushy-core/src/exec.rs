@@ -1013,6 +1013,9 @@ impl<'a> Ctx<'a> {
                     err: io.err.clone(),
                 };
                 let res = match cmd {
+                    Command::Simple(s) if i > 0 && s.is_pipe_filter() => {
+                        self.exec_pipe_filter(s, &stage).await
+                    }
                     Command::Simple(s) => self.exec_simple(s, &stage).await,
                     other => {
                         let stage = self.for_compound(&stage).await;
@@ -1513,6 +1516,63 @@ impl<'a> Ctx<'a> {
                 }
             }
         })
+    }
+
+    async fn exec_pipe_filter(&mut self, s: &Simple, io: &Io) -> Result<SimpleRes> {
+        self.subst_status = None;
+        let Some(word) = s.words.first() else {
+            return Ok(SimpleRes::Done(Ctl::Normal));
+        };
+        let pattern = match self.expand_single(word).await? {
+            Ok(p) => p,
+            Err(msg) => return self.abort(io, &msg),
+        };
+        let color = if self.state.var("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+            "--color=never"
+        } else {
+            "--color=auto"
+        };
+        let args = vec![
+            "-i".to_owned(),
+            "-F".to_owned(),
+            "-a".to_owned(),
+            "--line-buffered".to_owned(),
+            color.to_owned(),
+            "--".to_owned(),
+            pattern,
+        ];
+        let grep = if std::path::Path::new("/usr/bin/grep").is_file() {
+            "/usr/bin/grep"
+        } else {
+            "grep"
+        };
+        if self.state.options().xtrace {
+            let mut trace_argv = Vec::with_capacity(args.len() + 1);
+            trace_argv.push("grep".to_owned());
+            trace_argv.extend(args.iter().cloned());
+            self.trace(&[], &trace_argv, io)?;
+        }
+        let owned_io;
+        let io2 = if s.redirects.is_empty() {
+            io
+        } else {
+            owned_io = match self.open_redirs(&s.redirects, io).await? {
+                Ok(io2) => io2,
+                Err(msg) => {
+                    self.write_err(io, &msg)?;
+                    self.state.set_last_status(1);
+                    return Ok(SimpleRes::Done(Ctl::Normal));
+                }
+            };
+            &owned_io
+        };
+        match self.spawn(grep, &args, &[], io2)? {
+            Ok(sp) => Ok(SimpleRes::Spawned(sp)),
+            Err(status) => {
+                self.state.set_last_status(status);
+                Ok(SimpleRes::Done(Ctl::Normal))
+            }
+        }
     }
 
     fn plan(&self, sink: &Sink, is_err: bool, same_pipe: bool) -> Result<(Stdio, Plan)> {
