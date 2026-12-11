@@ -23,32 +23,16 @@ fn width(s: &str) -> usize {
     ratatui::text::Span::raw(s).width()
 }
 
-fn nu(c: Ui) -> Option<Color> {
-    Some(match c {
-        Ui::Reset => return None,
-        Ui::Black => Color::Black,
-        Ui::Red => Color::Red,
-        Ui::Green => Color::Green,
-        Ui::Yellow => Color::Yellow,
-        Ui::Blue => Color::Blue,
-        Ui::Magenta => Color::Magenta,
-        Ui::Cyan => Color::Cyan,
-        Ui::Gray => Color::LightGray,
-        Ui::DarkGray => Color::DarkGray,
-        Ui::LightRed => Color::LightRed,
-        Ui::LightGreen => Color::LightGreen,
-        Ui::LightYellow => Color::LightYellow,
-        Ui::LightBlue => Color::LightBlue,
-        Ui::LightMagenta => Color::LightMagenta,
-        Ui::LightCyan => Color::LightCyan,
-        Ui::White => Color::White,
-        Ui::Rgb(r, g, b) => Color::Rgb(r, g, b),
-        Ui::Indexed(i) => Color::Fixed(i),
-    })
-}
-
-fn fg(c: Ui) -> Style {
-    nu(c).map_or_else(Style::new, |c| Style::new().fg(c))
+/// Whether `bg` is a light terminal background (high perceived luminance).
+fn is_light_bg(bg: Ui) -> bool {
+    match bg {
+        Ui::White | Ui::Gray => true,
+        Ui::Rgb(r, g, b) => {
+            let lum = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+            lum > 140.0
+        }
+        _ => false,
+    }
 }
 
 /// Box-drawing characters, or their ASCII stand-ins.
@@ -73,6 +57,7 @@ struct Glyphs {
     arrow: &'static str,
     prompt: &'static str,
     skip: &'static str,
+    node: &'static str,
 }
 
 const UNICODE: Glyphs = Glyphs {
@@ -95,6 +80,7 @@ const UNICODE: Glyphs = Glyphs {
     arrow: "▸",
     prompt: "❯",
     skip: "○",
+    node: "⏣",
 };
 
 const ASCII: Glyphs = Glyphs {
@@ -117,9 +103,14 @@ const ASCII: Glyphs = Glyphs {
     arrow: ">",
     prompt: ">",
     skip: "-",
+    node: "@",
 };
 
 /// Colors and glyphs for AI output.
+///
+/// Uses a dedicated AI color palette (electric violet, holographic cyan, and
+/// cool ice-white on dark terminals; royal indigo, deep teal, and slate on
+/// light terminals) so AI panels and prose stay distinct from shell output.
 #[derive(Debug, Clone)]
 pub struct Pal {
     g: Glyphs,
@@ -128,10 +119,20 @@ pub struct Pal {
     accent: Style,
     cyber: Style,
     border: Style,
+    text: Style,
+    bold: Style,
+    italic: Style,
     ok: Style,
+    warn: Style,
     err: Style,
     dim: Style,
     code: Style,
+    pill_auto: Style,
+    pill_ask: Style,
+    pill_ok: Style,
+    pill_err: Style,
+    pill_warn: Style,
+    selected: Style,
     /// Columns available.
     pub width: usize,
 }
@@ -150,40 +151,83 @@ impl Pal {
             accent: Style::new(),
             cyber: Style::new(),
             border: Style::new(),
+            text: Style::new(),
+            bold: Style::new(),
+            italic: Style::new(),
             ok: Style::new(),
+            warn: Style::new(),
             err: Style::new(),
             dim: Style::new(),
             code: Style::new(),
+            pill_auto: Style::new(),
+            pill_ask: Style::new(),
+            pill_ok: Style::new(),
+            pill_err: Style::new(),
+            pill_warn: Style::new(),
+            selected: Style::new(),
             width: width.clamp(20, MAX_WIDTH),
         }
     }
 
-    /// Styles from `theme`. `color` is false when the output is not a terminal.
+    /// Styles derived for `theme` using a dedicated futuristic AI palette.
+    /// `color` is false when the output is not a terminal.
     #[must_use]
     pub fn new(theme: &Theme, ascii: bool, color: bool, width: usize) -> Self {
         let mut p = Self::plain(ascii, width);
         if color && !theme.plain {
-            let cyan = theme
-                .ansi
-                .get(6)
-                .copied()
-                .filter(|c| !matches!(c, Ui::Reset))
-                .or_else(|| (!matches!(theme.cursor, Ui::Reset)).then_some(theme.cursor))
-                .unwrap_or(theme.accent);
-            let muted = theme
-                .ansi
-                .get(8)
-                .copied()
-                .filter(|c| !matches!(c, Ui::Reset))
-                .map_or_else(|| fg(theme.foreground).dimmed(), fg);
             p.color = true;
-            p.accent = fg(theme.accent);
-            p.cyber = fg(cyan);
-            p.border = muted;
-            p.ok = fg(theme.success);
-            p.err = fg(theme.error);
-            p.dim = fg(theme.foreground).dimmed();
-            p.code = fg(theme.prompt_path);
+            if is_light_bg(theme.background) {
+                let violet = Color::Rgb(0x6d, 0x28, 0xd9);
+                let cyan = Color::Rgb(0x0e, 0x74, 0x90);
+                let ok = Color::Rgb(0x04, 0x78, 0x57);
+                let warn = Color::Rgb(0xb4, 0x53, 0x09);
+                let err = Color::Rgb(0xbe, 0x12, 0x3c);
+                let white = Color::Rgb(0xff, 0xff, 0xff);
+                p.accent = Style::new().fg(violet);
+                p.cyber = Style::new().fg(cyan);
+                p.border = Style::new().fg(Color::Rgb(0x81, 0x8c, 0xf8));
+                p.text = Style::new().fg(Color::Rgb(0x1e, 0x29, 0x3b));
+                p.bold = Style::new().fg(Color::Rgb(0x0f, 0x17, 0x2a)).bold();
+                p.italic = Style::new().fg(Color::Rgb(0x4c, 0x1d, 0x95)).italic();
+                p.ok = Style::new().fg(ok);
+                p.warn = Style::new().fg(warn);
+                p.err = Style::new().fg(err);
+                p.dim = Style::new().fg(Color::Rgb(0x64, 0x74, 0x8b));
+                p.code = Style::new().fg(Color::Rgb(0x03, 0x69, 0xa1));
+                p.pill_auto = Style::new().fg(white).on(cyan).bold();
+                p.pill_ask = Style::new().fg(white).on(violet).bold();
+                p.pill_ok = Style::new().fg(white).on(ok).bold();
+                p.pill_err = Style::new().fg(white).on(err).bold();
+                p.pill_warn = Style::new().fg(white).on(warn).bold();
+                p.selected = Style::new().fg(white).on(violet).bold();
+            } else {
+                let ink = Color::Rgb(0x05, 0x05, 0x0a);
+                let violet = Color::Rgb(0xc0, 0x84, 0xfc);
+                let cyan = Color::Rgb(0x38, 0xd9, 0xff);
+                let ok = Color::Rgb(0x34, 0xd3, 0x99);
+                let warn = Color::Rgb(0xfb, 0xbf, 0x24);
+                let err = Color::Rgb(0xff, 0x4d, 0x6d);
+                p.accent = Style::new().fg(violet);
+                p.cyber = Style::new().fg(cyan);
+                p.border = Style::new().fg(Color::Rgb(0x6d, 0x5c, 0xae));
+                p.text = Style::new().fg(Color::Rgb(0xe2, 0xec, 0xff));
+                p.bold = Style::new().fg(Color::Rgb(0xff, 0xff, 0xff)).bold();
+                p.italic = Style::new().fg(Color::Rgb(0xc4, 0xb5, 0xfd)).italic();
+                p.ok = Style::new().fg(ok);
+                p.warn = Style::new().fg(warn);
+                p.err = Style::new().fg(err);
+                p.dim = Style::new().fg(Color::Rgb(0x88, 0x92, 0xb0));
+                p.code = Style::new().fg(Color::Rgb(0x7d, 0xf9, 0xff));
+                p.pill_auto = Style::new().fg(ink).on(cyan).bold();
+                p.pill_ask = Style::new().fg(ink).on(violet).bold();
+                p.pill_ok = Style::new().fg(ok).on(Color::Rgb(0x0a, 0x29, 0x20)).bold();
+                p.pill_err = Style::new()
+                    .fg(Color::Rgb(0xff, 0xff, 0xff))
+                    .on(Color::Rgb(0xe1, 0x1d, 0x48))
+                    .bold();
+                p.pill_warn = Style::new().fg(ink).on(warn).bold();
+                p.selected = Style::new().fg(ink).on(violet).bold();
+            }
         }
         p
     }
@@ -218,7 +262,13 @@ impl Pal {
     }
 
     fn bold(&self, text: &str) -> String {
-        self.paint(Style::new().bold(), text)
+        self.paint(self.bold, text)
+    }
+
+    /// Primary AI violet accent, bold.
+    #[must_use]
+    pub fn accent_bold(&self, text: &str) -> String {
+        self.paint(self.accent.bold(), text)
     }
 
     /// Dimmed text, for status lines such as "thinking".
@@ -239,14 +289,28 @@ impl Pal {
         self.paint(self.cyber.bold(), text)
     }
 
+    /// Success-colored bold text.
+    #[must_use]
+    pub fn ok_bold(&self, text: &str) -> String {
+        self.paint(self.ok.bold(), text)
+    }
+
+    /// Warning/elevation bold text.
+    #[must_use]
+    pub fn warn_bold(&self, text: &str) -> String {
+        self.paint(self.warn.bold(), text)
+    }
+
+    /// Error-colored bold text.
+    #[must_use]
+    pub fn err_bold(&self, text: &str) -> String {
+        self.paint(self.err.bold(), text)
+    }
+
     /// Highlighted active choice pill for interactive pickers.
     #[must_use]
     pub fn selected(&self, text: &str) -> String {
-        if self.color {
-            self.cyber.bold().reverse().paint(text).to_string()
-        } else {
-            text.to_owned()
-        }
+        self.paint(self.selected, text)
     }
 
     /// The vertical timeline rail prefix (`┃` or `|`).
@@ -427,7 +491,11 @@ impl Pal {
         } else {
             self.err.bold()
         };
-        let meta_style = if completed { self.ok } else { self.err };
+        let meta_style = if completed {
+            self.pill_ok
+        } else {
+            self.pill_err
+        };
         let fill = w
             .saturating_sub(width(&title_plain) + width(&meta_plain))
             .max(1);
@@ -462,23 +530,19 @@ impl Pal {
     #[must_use]
     pub fn agent_banner(&self, goal: &str, auto: bool, max_steps: usize, env_line: &str) -> String {
         let g = &self.g;
-        let title_plain = format!(" {} XSH AGENT ", g.diamond);
+        let title_plain = format!(" {} XSH // AGENT ", g.diamond);
         let badge_plain = if auto {
             format!(" AUTO · 0/{max_steps} ")
         } else {
             format!(" ASK · 0/{max_steps} ")
         };
-        let badge_style = if auto {
-            self.cyber.bold()
-        } else {
-            self.accent.bold()
-        };
+        let badge_style = if auto { self.pill_auto } else { self.pill_ask };
         let mut out = String::from("\n");
         let _ = writeln!(
             out,
             "{}",
             self.hud_header_line(
-                &self.paint(self.cyber.bold(), &title_plain),
+                &self.paint(self.accent.bold(), &title_plain),
                 width(&title_plain),
                 &self.paint(badge_style, &badge_plain),
                 width(&badge_plain),
@@ -487,18 +551,25 @@ impl Pal {
         let inner = self.width.saturating_sub(4).max(16);
         let goal_w = inner.saturating_sub(3).max(12);
         for (idx, line) in wrap(&spans(goal.trim()), goal_w).iter().enumerate() {
-            let (text, lw) = self.styled(line);
+            let (text, lw) = self.styled_as(line, self.bold);
             let prefix = if idx == 0 {
-                format!(" {} ", self.paint(self.accent.bold(), g.prompt))
+                format!(" {} ", self.paint(self.cyber.bold(), g.prompt))
             } else {
                 "   ".to_owned()
             };
-            out.push_str(&self.hud_box_row(&format!("{prefix}{}", self.bold(&text)), lw + 3));
+            out.push_str(&self.hud_box_row(&format!("{prefix}{text}"), lw + 3));
         }
         if !env_line.is_empty() {
-            let trimmed = truncate(env_line, inner.saturating_sub(1));
+            let trimmed = truncate(env_line, inner.saturating_sub(3));
             let lw = width(&trimmed);
-            out.push_str(&self.hud_box_row(&format!(" {}", self.dim(&trimmed)), lw + 1));
+            out.push_str(&self.hud_box_row(
+                &format!(
+                    " {} {}",
+                    self.paint(self.accent, g.node),
+                    self.dim(&trimmed)
+                ),
+                lw + 3,
+            ));
         }
         out.push_str(&self.hud_bottom_closed());
         out
@@ -520,9 +591,9 @@ impl Pal {
             None => format!(" {} STEP {step:02} ", g.arrow),
         };
         let (badge_plain, badge_style) = if blocked {
-            (" BLOCKED ".to_owned(), self.err.bold())
+            (" BLOCKED ".to_owned(), self.pill_err)
         } else {
-            (format!(" GUARD {} ", g.ok), self.ok.bold())
+            (format!(" GUARD {} ", g.ok), self.pill_ok)
         };
         let mut out = String::from("\n");
         let _ = writeln!(
@@ -548,20 +619,18 @@ impl Pal {
             .collect();
         let cmd_lines = wrap(&cmd_toks, inner.saturating_sub(3).max(12));
         for (i, line) in cmd_lines.iter().enumerate() {
-            let (text, lw) = self.styled(line);
+            let (text, lw) = self.styled_as(line, self.code.bold());
             let lead = if i == 0 {
-                format!(" {} ", self.paint(self.cyber.bold(), "$"))
+                format!(" {} ", self.paint(self.accent.bold(), "$"))
             } else {
                 "   ".to_owned()
             };
-            out.push_str(&self.hud_box_row(&format!("{lead}{}", self.bold(&text)), lw + 3));
+            out.push_str(&self.hud_box_row(&format!("{lead}{text}"), lw + 3));
         }
         if !reason.is_empty() {
             for line in wrap(&spans(reason), inner.saturating_sub(3).max(12)) {
-                let (text, lw) = self.styled(&line);
-                out.push_str(
-                    &self.hud_box_row(&format!("   {}", self.paint(self.dim, &text)), lw + 3),
-                );
+                let (text, lw) = self.styled_as(&line, self.dim);
+                out.push_str(&self.hud_box_row(&format!("   {text}"), lw + 3));
             }
         }
         out
@@ -579,18 +648,36 @@ impl Pal {
         self.hud_divider_open("APPROVAL")
     }
 
+    /// Divider inside a step card when elevated sudo credentials are required.
+    #[must_use]
+    pub fn step_sudo_bar(&self) -> String {
+        let g = &self.g;
+        let left = " SUDO AUTH ";
+        let badge = " ELEVATION ";
+        let fill = self
+            .width
+            .saturating_sub(4 + width(left) + width(badge))
+            .max(1);
+        format!(
+            "{}{}{}{}{}{}\n",
+            self.paint(self.border, &format!("{}{}", g.lt, g.h)),
+            self.paint(self.warn.bold(), left),
+            self.paint(self.border, &self.rule(fill)),
+            self.paint(self.pill_warn, badge),
+            self.paint(self.border, g.h),
+            self.paint(self.border, g.br),
+        )
+    }
+
     /// Footer after a command completes, showing status and elapsed duration.
     #[must_use]
     pub fn step_done(&self, status: i32, elapsed: std::time::Duration) -> String {
         let g = &self.g;
         let dur = Self::fmt_elapsed(elapsed);
         let (badge, style) = if status == 0 {
-            (format!(" {} exit 0 · {dur} ", g.ok), self.ok.bold())
+            (format!(" {} exit 0 · {dur} ", g.ok), self.pill_ok)
         } else {
-            (
-                format!(" {} exit {status} · {dur} ", g.fail),
-                self.err.bold(),
-            )
+            (format!(" {} exit {status} · {dur} ", g.fail), self.pill_err)
         };
         let fill = self.width.saturating_sub(width(&badge) + 2).max(4);
         format!(
@@ -628,28 +715,32 @@ impl Pal {
         let mut lines: Vec<String> = Vec::new();
 
         let title_plain = format!(" {} XSH // AI ", g.diamond);
-        let fill = box_w.saturating_sub(width(&title_plain) + 3).max(2);
+        let badge_plain = " MODE ";
+        let fill = box_w
+            .saturating_sub(4 + width(&title_plain) + width(badge_plain))
+            .max(1);
         lines.push(format!(
-            "{}{}{}{}",
+            "{}{}{}{}{}{}",
             border(&format!("{}{}", g.tl, g.h)),
-            self.paint(self.cyber.bold(), &title_plain),
+            self.paint(self.accent.bold(), &title_plain),
             border(&self.rule(fill)),
+            self.paint(self.pill_ask, badge_plain),
+            border(g.h),
             border(g.tr),
         ));
 
         let prompt_lines = wrap(&spans(prompt.trim()), inner.saturating_sub(3).max(12));
         for (i, tok_line) in prompt_lines.iter().take(2).enumerate() {
-            let (text, lw) = self.styled(tok_line);
+            let (text, lw) = self.styled_as(tok_line, self.bold);
             let prefix = if i == 0 {
-                format!(" {} ", self.paint(self.accent.bold(), g.prompt))
+                format!(" {} ", self.paint(self.cyber.bold(), g.prompt))
             } else {
                 "   ".to_owned()
             };
             let pad = " ".repeat(inner.saturating_sub(lw + 3));
             lines.push(format!(
-                "{} {prefix}{}{pad} {}",
+                "{} {prefix}{text}{pad} {}",
                 border(g.v),
-                self.bold(&text),
                 border(g.v)
             ));
         }
@@ -659,14 +750,14 @@ impl Pal {
         lines.push(format!(
             "{}{}{}{}",
             border(&format!("{}{}", g.lt, g.h)),
-            self.paint(self.dim, div_plain),
+            self.paint(self.cyber, div_plain),
             border(&self.rule(div_fill)),
             border(g.rt),
         ));
 
         let choices = [
             ("[1] Ask agent", "Approve each command before it runs"),
-            ("[2] Agent auto", "Autopilot · safety guard active"),
+            ("[2] Agent auto", "Autopilot · safety guard & sudo prompts"),
         ];
         for (idx, (name, desc)) in choices.iter().enumerate() {
             let active = idx == selected;
@@ -684,9 +775,9 @@ impl Pal {
             let content = if active {
                 format!(
                     " {} {}{}",
-                    self.paint(self.ok.bold(), cursor),
+                    self.paint(self.cyber.bold(), cursor),
                     self.selected(&pill),
-                    self.paint(Style::new(), &desc_fit)
+                    self.paint(self.text, &desc_fit)
                 )
             } else {
                 format!("   {}{}", self.dim(&pill), self.dim(&desc_fit))
@@ -723,7 +814,7 @@ impl Pal {
             if i == selected {
                 parts.push(format!(
                     "{} {}",
-                    self.paint(self.ok.bold(), g.arrow),
+                    self.paint(self.cyber.bold(), g.arrow),
                     self.selected(&format!(" {label} "))
                 ));
             } else {
@@ -779,13 +870,13 @@ impl Pal {
     pub fn suggestion(&self, command: &str, note: &str) -> String {
         let mut out = format!(
             "  {} {}\n",
-            self.paint(self.dim, "$"),
+            self.paint(self.accent.bold(), "$"),
             self.paint(self.code.bold(), command)
         );
         if !note.is_empty() {
             for line in wrap(&spans(note), self.width.saturating_sub(4).max(16)) {
-                let (text, _) = self.styled(&line);
-                let _ = writeln!(out, "  {}", self.paint(self.dim, &text));
+                let (text, _) = self.styled_as(&line, self.dim);
+                let _ = writeln!(out, "  {text}");
             }
         }
         out
@@ -796,7 +887,7 @@ impl Pal {
     pub fn said(&self, text: &str) -> String {
         let mut out = String::new();
         let rail = self.rail();
-        let icon = self.paint(self.cyber.bold(), self.g.diamond);
+        let icon = self.paint(self.accent.bold(), self.g.diamond);
         for (idx, (line, _)) in markdown(text, self.width.saturating_sub(5).max(16), self)
             .into_iter()
             .enumerate()
@@ -821,15 +912,29 @@ impl Pal {
                 w += 1;
             }
             let style = match t.kind {
-                Kind::Plain => Style::new(),
-                Kind::Bold => Style::new().bold(),
-                Kind::Italic => Style::new().italic(),
+                Kind::Plain => self.text,
+                Kind::Bold => self.bold,
+                Kind::Italic => self.italic,
                 Kind::Code => self.code,
             };
             s.push_str(&self.paint(style, &t.text));
             w += width(&t.text);
         }
         (s, w)
+    }
+
+    fn styled_as(&self, tokens: &[Tok], style: Style) -> Out {
+        let mut plain = String::new();
+        let mut w = 0;
+        for t in tokens {
+            if t.space {
+                plain.push(' ');
+                w += 1;
+            }
+            plain.push_str(&t.text);
+            w += width(&t.text);
+        }
+        (self.paint(style, &plain), w)
     }
 }
 
@@ -1147,7 +1252,7 @@ fn list_item(line: &str) -> Option<(usize, String, &str)> {
 /// the index of the line after it.
 fn code_block(lines: &[&str], start: usize, max: usize, pal: &Pal, out: &mut Vec<Out>) -> usize {
     let fence = &lines[start].trim()[..3];
-    let bar = pal.paint(pal.dim, pal.g.v);
+    let bar = pal.paint(pal.border, pal.g.v);
     let mut i = start + 1;
     while i < lines.len() && !lines[i].trim().starts_with(fence) {
         let code = truncate(&strip_ansi(lines[i]), max.saturating_sub(2));
@@ -1208,25 +1313,17 @@ pub fn markdown(text: &str, max: usize, pal: &Pal) -> Vec<Out> {
             flush(&mut para, &mut out);
             let heading = trimmed.trim_start_matches('#').trim();
             for words in wrap(&spans(heading), max) {
-                let plain: Vec<Tok> = words
-                    .into_iter()
-                    .map(|tok| Tok {
-                        kind: Kind::Plain,
-                        ..tok
-                    })
-                    .collect();
-                let (text, cols) = pal.styled(&plain);
-                out.push((pal.paint(pal.accent.bold(), &text), cols));
+                out.push(pal.styled_as(&words, pal.accent.bold()));
             }
         } else if matches!(trimmed, "---" | "***" | "___") {
             flush(&mut para, &mut out);
-            out.push((pal.paint(pal.dim, &pal.rule(max.min(40))), max.min(40)));
+            out.push((pal.paint(pal.border, &pal.rule(max.min(40))), max.min(40)));
         } else if let Some(quote) = trimmed.strip_prefix('>') {
             flush(&mut para, &mut out);
-            let bar = pal.paint(pal.dim, pal.g.v);
+            let bar = pal.paint(pal.border, pal.g.v);
             for words in wrap(&spans(quote.trim()), max.saturating_sub(2)) {
-                let (text, cols) = pal.styled(&words);
-                out.push((format!("{bar} {}", pal.paint(pal.dim, &text)), cols + 2));
+                let (text, cols) = pal.styled_as(&words, pal.dim);
+                out.push((format!("{bar} {text}"), cols + 2));
             }
         } else if let Some((indent, num, body)) = list_item(line) {
             flush(&mut para, &mut out);
@@ -1294,18 +1391,26 @@ fn table(head: &[String], rows: &[Vec<String>], max: usize, pal: &Pal) -> Vec<Ou
     let total = widths.iter().sum::<usize>() + 3 * n + 1;
     let border = |l: &str, m: &str, r: &str| {
         let mid: Vec<String> = widths.iter().map(|w| pal.rule(w + 2)).collect();
-        (pal.paint(pal.dim, &format!("{l}{}{r}", mid.join(m))), total)
+        (
+            pal.paint(pal.border, &format!("{l}{}{r}", mid.join(m))),
+            total,
+        )
     };
     let row_lines = |r: &[String], header: bool| -> Vec<Out> {
         let wrapped: Vec<Vec<Vec<Tok>>> = (0..n).map(|c| wrap(&cell(r, c), widths[c])).collect();
         let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
-        let bar = pal.paint(pal.dim, g.v);
+        let bar = pal.paint(pal.border, g.v);
         (0..height)
             .map(|k| {
                 let mut s = bar.clone();
                 for (c, col) in wrapped.iter().enumerate() {
-                    let (text, w) = col.get(k).map_or((String::new(), 0), |l| pal.styled(l));
-                    let text = if header { pal.bold(&text) } else { text };
+                    let (text, w) = col.get(k).map_or((String::new(), 0), |l| {
+                        if header {
+                            pal.styled_as(l, pal.cyber.bold())
+                        } else {
+                            pal.styled(l)
+                        }
+                    });
                     let pad = " ".repeat(widths[c].saturating_sub(w));
                     let _ = write!(s, " {text}{pad} {bar}");
                 }
@@ -1427,7 +1532,7 @@ mod tests {
             10,
             "~/code · ollama/test · guard: rules",
         );
-        assert!(banner.contains("XSH AGENT"), "{banner}");
+        assert!(banner.contains("XSH // AGENT"), "{banner}");
         assert!(banner.contains("ASK · 0/10"), "{banner}");
         assert!(banner.contains("check my router"), "{banner}");
         for line in banner.trim().lines() {
@@ -1450,6 +1555,13 @@ mod tests {
         }
         assert!(pal.step_output_bar().contains("LIVE OUTPUT"));
         assert!(pal.step_action_bar().contains("APPROVAL"));
+        let sudo_bar = pal.step_sudo_bar();
+        assert!(sudo_bar.contains("SUDO AUTH") && sudo_bar.contains("ELEVATION"));
+        assert_eq!(
+            width(sudo_bar.trim()),
+            68,
+            "sudo_bar width mismatch: {sudo_bar:?}"
+        );
         assert_eq!(pal.card_no_output(), "┃  (no output)\n");
 
         let (picker, rows) = pal.mode_picker_frame("find large files", 1);
@@ -1499,5 +1611,29 @@ mod tests {
         );
         assert!(r.contains("│ 2 │ ls *.txt"), "globs are not italics: {r}");
         assert_eq!(cells(r"| a \| b | c |"), ["a | b", "c"]);
+    }
+
+    #[test]
+    fn dedicated_ai_palette_distinguishes_dark_light_and_plain() -> anyhow::Result<()> {
+        let dark = Theme::builtin("neon")?;
+        let dark_pal = Pal::new(&dark, false, true, 72);
+        let dark_ans = dark_pal.answer("Hello world");
+        // Dark AI prose uses cool ice-white (#e2ecff = 226;236;255), distinct from shell neon green.
+        assert!(dark_ans.contains("38;2;226;236;255"), "{dark_ans:?}");
+        assert!(!dark_ans.contains("38;2;20;255;177"), "{dark_ans:?}");
+        let dark_banner = dark_pal.agent_banner("scan", true, 50, "~/code");
+        // Electric violet accent (#c084fc = 192;132;252) and cyan auto pill (#38d9ff = 56;217;255).
+        assert!(dark_banner.contains("38;2;192;132;252"), "{dark_banner:?}");
+        assert!(dark_banner.contains("48;2;56;217;255"), "{dark_banner:?}");
+
+        let light = Theme::builtin("solarized-light")?;
+        let light_pal = Pal::new(&light, false, true, 72);
+        let light_ans = light_pal.answer("Hello world");
+        assert!(light_ans.contains("38;2;30;41;59"), "{light_ans:?}");
+
+        let mono = Theme::builtin("mono")?;
+        let mono_pal = Pal::new(&mono, false, true, 72);
+        assert!(!mono_pal.answer("Hello world").contains('\x1b'));
+        Ok(())
     }
 }

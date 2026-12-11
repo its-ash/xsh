@@ -1,14 +1,19 @@
 //! Interactive futuristic terminal HUD widgets for agent mode:
 //! inline mode picker (`Ask agent` vs `Agent auto`), live animated thinking
-//! spinner, and single-line step approval bar.
+//! spinner, single-line step approval bar, and secure `sudo` elevation prompt.
 
+use std::collections::BTreeMap;
 use std::io::{IsTerminal as _, Write as _};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use rushy_core::ast::{AndOr, Command, Compound, List, Pipe, Seg, Simple, Word};
+use tokio::io::AsyncWriteExt as _;
+use zeroize::Zeroizing;
 
 use crate::pretty::Pal;
 
@@ -36,6 +41,17 @@ pub enum StepAction {
     AutoRest,
     /// Abort the agent run.
     Abort,
+}
+
+/// Outcome of a `sudo` credential prompt inside agent mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SudoAuth {
+    /// Credentials verified and cached in the controlling terminal's sudo timestamp.
+    Authenticated,
+    /// User skipped/cancelled, entered an empty password, or failed all attempts.
+    Declined,
+    /// User pressed Ctrl-C during the prompt.
+    Interrupted,
 }
 
 /// Restores cooked terminal mode and cursor visibility on drop.
@@ -305,7 +321,7 @@ fn spinner_line(pal: &Pal, label: &str, tick: usize, elapsed: Duration) -> Strin
     format!(
         "{}  {} {}  {}  {}  {}",
         pal.rail(),
-        pal.cyber_bold(spin),
+        pal.accent_bold(spin),
         pal.cyber(bar),
         pal.dim(label),
         pal.cyber(&secs),
@@ -399,6 +415,459 @@ impl Drop for Spinner {
     }
 }
 
+// ---------------------------------------------------------------- sudo auth
+
+const SUDO_BIN: &str = "/usr/bin/sudo";
+const MAX_SUDO_ATTEMPTS: usize = 3;
+
+/// Returns whether `command` invokes `sudo` in a way that may require
+/// authentication (including `sudo -n ...`, pipelines, and wrappers).
+#[must_use]
+pub fn command_uses_sudo(command: &str) -> bool {
+    let Ok(list) = rushy_core::parser::parse_program(command, &BTreeMap::new()) else {
+        return false;
+    };
+    list_uses_sudo(&list)
+}
+
+fn list_uses_sudo(list: &List) -> bool {
+    list.0.iter().any(|item| and_or_uses_sudo(&item.and_or))
+}
+
+fn and_or_uses_sudo(ao: &AndOr) -> bool {
+    pipe_uses_sudo(&ao.first) || ao.rest.iter().any(|(_, p)| pipe_uses_sudo(p))
+}
+
+fn pipe_uses_sudo(pipe: &Pipe) -> bool {
+    pipe.commands.iter().enumerate().any(|(i, cmd)| {
+        if i > 0
+            && let Command::Simple(s) = cmd
+            && s.is_pipe_filter()
+        {
+            return false;
+        }
+        cmd_uses_sudo(cmd)
+    })
+}
+
+fn cmd_uses_sudo(cmd: &Command) -> bool {
+    match cmd {
+        Command::Simple(s) => simple_uses_sudo(s),
+        Command::Compound(c, _) => compound_uses_sudo(c),
+        Command::Function(_, body) => cmd_uses_sudo(body),
+    }
+}
+
+fn compound_uses_sudo(c: &Compound) -> bool {
+    match c {
+        Compound::Group(l) | Compound::Subshell(l) => list_uses_sudo(l),
+        Compound::If {
+            branches,
+            otherwise,
+        } => {
+            branches
+                .iter()
+                .any(|(cond, body)| list_uses_sudo(cond) || list_uses_sudo(body))
+                || otherwise.as_ref().is_some_and(list_uses_sudo)
+        }
+        Compound::For { items, body, .. } => {
+            items
+                .as_ref()
+                .is_some_and(|ws| ws.iter().any(word_has_nested_sudo))
+                || list_uses_sudo(body)
+        }
+        Compound::ArithFor { body, .. } => list_uses_sudo(body),
+        Compound::While { cond, body, .. } => list_uses_sudo(cond) || list_uses_sudo(body),
+        Compound::Case { word, arms } => {
+            word_has_nested_sudo(word) || arms.iter().any(|a| list_uses_sudo(&a.body))
+        }
+        Compound::Arith(w) => word_has_nested_sudo(w),
+        Compound::Cond(ws) => ws.iter().any(word_has_nested_sudo),
+    }
+}
+
+fn word_has_nested_sudo(word: &Word) -> bool {
+    word.segs.iter().any(|seg| match seg {
+        Seg::Command { body, .. } | Seg::ProcIn(body) | Seg::ProcOut(body) => list_uses_sudo(body),
+        Seg::Arith { expr, .. } => word_has_nested_sudo(expr),
+        Seg::Lit { .. } | Seg::Tilde(_) | Seg::Param { .. } => false,
+    })
+}
+
+fn word_literal(word: &Word) -> Option<String> {
+    let mut out = String::new();
+    for seg in &word.segs {
+        if let Seg::Lit { text, .. } = seg {
+            out.push_str(text);
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn simple_uses_sudo(s: &Simple) -> bool {
+    if s.assigns.iter().any(|a| word_has_nested_sudo(&a.value))
+        || s.words.iter().any(word_has_nested_sudo)
+    {
+        return true;
+    }
+    let words: Vec<String> = s
+        .words
+        .iter()
+        .map(|w| word_literal(w).unwrap_or_default())
+        .collect();
+    let trimmed = skip_wrappers(&words);
+    let Some((prog, args)) = trimmed.split_first() else {
+        return false;
+    };
+    let base = prog.rsplit('/').next().unwrap_or(prog);
+    base == "sudo" && sudo_needs_auth(args)
+}
+
+fn skip_wrappers(mut words: &[String]) -> &[String] {
+    loop {
+        let Some(head) = words.first() else {
+            return words;
+        };
+        let base = head.rsplit('/').next().unwrap_or(head);
+        match base {
+            "nohup" | "time" | "command" | "caffeinate" => {
+                words = &words[1..];
+                while let Some(arg) = words.first() {
+                    if arg == "--" {
+                        words = &words[1..];
+                        break;
+                    }
+                    if arg.starts_with('-') {
+                        words = &words[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "env" => {
+                words = &words[1..];
+                while let Some(arg) = words.first() {
+                    if arg == "--" {
+                        words = &words[1..];
+                        break;
+                    }
+                    if matches!(arg.as_str(), "-u" | "-C" | "-S") {
+                        words = words.get(2..).unwrap_or_default();
+                    } else if arg.starts_with('-') || arg.contains('=') {
+                        words = &words[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "nice" => {
+                words = &words[1..];
+                while let Some(arg) = words.first() {
+                    if arg == "-n" {
+                        words = words.get(2..).unwrap_or_default();
+                    } else if arg.starts_with('-') {
+                        words = &words[1..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return words,
+        }
+    }
+}
+
+fn sudo_needs_auth(args: &[String]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    if matches!(
+        args,
+        [a] if matches!(a.as_str(), "-h" | "-k" | "--reset-timestamp")
+    ) {
+        return false;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return i + 1 < args.len();
+        }
+        if matches!(
+            arg,
+            "--help" | "-V" | "--version" | "-K" | "--remove-timestamp"
+        ) {
+            return false;
+        }
+        if matches!(
+            arg,
+            "-u" | "--user"
+                | "-g"
+                | "--group"
+                | "-C"
+                | "--close-from"
+                | "-D"
+                | "--chdir"
+                | "-h"
+                | "--host"
+                | "-p"
+                | "--prompt"
+                | "-R"
+                | "--chroot"
+                | "-r"
+                | "--role"
+                | "-t"
+                | "--type"
+                | "-T"
+                | "--command-timeout"
+                | "-U"
+                | "--other-user"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    true
+}
+
+/// Returns whether `stderr` indicates `sudo` failed because a password is needed.
+#[must_use]
+pub fn stderr_needs_sudo_password(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("sudo: a password is required")
+        || lower.contains("sudo: a terminal is required to read the password")
+        || lower.contains("sudo: no tty present and no askpass program specified")
+        || (lower.contains("sudo:") && lower.contains("password is required"))
+}
+
+/// Checks non-interactively whether this terminal already holds a valid `sudo` ticket.
+pub async fn sudo_has_ticket() -> bool {
+    let mut cmd = tokio::process::Command::new(SUDO_BIN);
+    cmd.args(["-n", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    tokio::time::timeout(Duration::from_secs(3), cmd.status())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|st| st.success())
+}
+
+/// Validates `password` with `/usr/bin/sudo -S -p "" -v` to stamp the terminal's
+/// credential cache without echoing or logging the secret.
+async fn verify_sudo_password(password: &str) -> bool {
+    let mut payload = Zeroizing::new(String::with_capacity(password.len() + 1));
+    payload.push_str(password);
+    payload.push('\n');
+
+    let mut cmd = tokio::process::Command::new(SUDO_BIN);
+    cmd.args(["-S", "-p", "", "-v"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes()).await;
+        let _ = stdin.flush().await;
+    }
+    drop(payload);
+    tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|st| st.success())
+}
+
+enum PasswordInput {
+    Entered(Zeroizing<String>),
+    Declined,
+    Interrupted,
+}
+
+fn read_password_raw(pal: &Pal, user: &str, stop: &AtomicBool) -> PasswordInput {
+    let Some(_raw) = RawGuard::enter() else {
+        return PasswordInput::Declined;
+    };
+    let mut buf = Zeroizing::new(String::new());
+    let lock = if pal.is_ascii() { "*" } else { "◈" };
+    let mask_ch = if pal.is_ascii() { '*' } else { '•' };
+    let label = format!("Password for {user}:");
+    let hint = "(Enter verify · Esc skip)";
+    let max_dots = pal
+        .width
+        .saturating_sub(label.len() + hint.len() + 12)
+        .clamp(8, 32);
+
+    let draw = |len: usize| {
+        let shown = len.min(max_dots);
+        let dots: String = std::iter::repeat_n(mask_ch, shown).collect();
+        let mut err = std::io::stderr();
+        let _ = write!(
+            err,
+            "\r\x1b[2K{}  {} {} {}  {}",
+            pal.rail(),
+            pal.warn_bold(lock),
+            pal.cyber_bold(&label),
+            pal.accent_bold(&dots),
+            pal.dim(hint),
+        );
+        let _ = err.flush();
+    };
+    draw(0);
+
+    let result = loop {
+        if stop.load(Ordering::SeqCst) {
+            break PasswordInput::Interrupted;
+        }
+        match event::poll(Duration::from_millis(80)) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => break PasswordInput::Declined,
+        }
+        let Ok(Event::Key(k)) = event::read() else {
+            continue;
+        };
+        if k.kind != KeyEventKind::Press {
+            continue;
+        }
+        match k.code {
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                break PasswordInput::Interrupted;
+            }
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                buf.clear();
+                draw(0);
+            }
+            KeyCode::Esc => break PasswordInput::Declined,
+            KeyCode::Enter => {
+                if buf.is_empty() {
+                    break PasswordInput::Declined;
+                }
+                break PasswordInput::Entered(std::mem::take(&mut buf));
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+                draw(buf.chars().count());
+            }
+            KeyCode::Char(c)
+                if !c.is_control()
+                    && !k
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                buf.push(c);
+                draw(buf.chars().count());
+            }
+            _ => {}
+        }
+    };
+
+    let mut err = std::io::stderr();
+    let _ = err.write_all(b"\r\x1b[2K");
+    let _ = err.flush();
+    result
+}
+
+/// Prompts the user inside the active step card for their `sudo` password and
+/// validates it with `/usr/bin/sudo -S -p "" -v` (up to 3 attempts).
+pub async fn ensure_sudo_auth(pal: &Pal, user: &str) -> SudoAuth {
+    let safe_user: String = user.chars().filter(|c| !c.is_control()).collect();
+    let who = if safe_user.is_empty() {
+        "sudo".to_owned()
+    } else {
+        safe_user
+    };
+    let ok_mark = if pal.is_ascii() { "ok" } else { "✓" };
+    let fail_mark = if pal.is_ascii() { "x" } else { "✗" };
+    let skip_mark = if pal.is_ascii() { "-" } else { "○" };
+    let lock_mark = if pal.is_ascii() { "*" } else { "◈" };
+
+    eprint!("{}", pal.step_sudo_bar());
+    let _ = std::io::stderr().flush();
+
+    for attempt in 1..=MAX_SUDO_ATTEMPTS {
+        let pal_c = pal.clone();
+        let who_c = who.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let _guard = StopFlag(Arc::clone(&stop));
+        let input = tokio::task::spawn_blocking(move || read_password_raw(&pal_c, &who_c, &stop))
+            .await
+            .unwrap_or(PasswordInput::Declined);
+
+        let password = match input {
+            PasswordInput::Entered(pw) => pw,
+            PasswordInput::Declined => {
+                eprintln!(
+                    "{}  {} {}",
+                    pal.rail(),
+                    pal.dim(skip_mark),
+                    pal.dim("Sudo authentication declined")
+                );
+                return SudoAuth::Declined;
+            }
+            PasswordInput::Interrupted => return SudoAuth::Interrupted,
+        };
+
+        {
+            let mut err = std::io::stderr();
+            let _ = write!(
+                err,
+                "\r\x1b[2K{}  {} {}",
+                pal.rail(),
+                pal.warn_bold(lock_mark),
+                pal.dim("Verifying credentials…")
+            );
+            let _ = err.flush();
+        }
+
+        let valid = verify_sudo_password(&password).await;
+        drop(password);
+
+        if valid {
+            eprintln!(
+                "\r\x1b[2K{}  {} {} {}",
+                pal.rail(),
+                pal.ok_bold(ok_mark),
+                pal.ok_bold("Sudo authenticated"),
+                pal.dim("· credentials cached")
+            );
+            return SudoAuth::Authenticated;
+        }
+
+        let left = MAX_SUDO_ATTEMPTS - attempt;
+        if left > 0 {
+            let word = if left == 1 { "attempt" } else { "attempts" };
+            eprintln!(
+                "\r\x1b[2K{}  {} {}",
+                pal.rail(),
+                pal.err_bold(fail_mark),
+                pal.err_bold(&format!("Incorrect password — {left} {word} left"))
+            );
+        } else {
+            eprintln!(
+                "\r\x1b[2K{}  {} {}",
+                pal.rail(),
+                pal.err_bold(fail_mark),
+                pal.err_bold("Sudo authentication failed")
+            );
+        }
+    }
+
+    SudoAuth::Declined
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +905,53 @@ mod tests {
         assert!(line.contains("Thinking…"), "{line}");
         assert!(line.contains("1.2s") || line.contains("1.3s"), "{line}");
         assert!(line.contains("Ctrl-C"), "{line}");
+    }
+
+    #[test]
+    fn detects_sudo_commands_accurately() {
+        for yes in [
+            "sudo -n nmap -sn -PR 192.168.0.0/24",
+            "sudo ls /var/db",
+            "/usr/bin/sudo -u root id",
+            "FOO=1 sudo dscacheutil -flushcache",
+            "env LANG=C sudo arp-scan -l",
+            "echo hi | sudo tee /tmp/x",
+            "ls && sudo -k nmap -sn 192.168.0.0/24",
+            "echo $(sudo whoami)",
+            "sudo -v",
+        ] {
+            assert!(command_uses_sudo(yes), "expected sudo detection for: {yes}");
+        }
+
+        for no in [
+            "nmap -sn 192.168.0.0/24",
+            "sudo --version",
+            "sudo -V",
+            "sudo -h",
+            "sudo --help",
+            "sudo -k",
+            "sudo -K",
+            "sudo",
+            "echo \"sudo -n nmap\"",
+            "ps aux | \"sudo\"",
+        ] {
+            assert!(
+                !command_uses_sudo(no),
+                "unexpected sudo detection for: {no}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_sudo_password_required_stderr() {
+        assert!(stderr_needs_sudo_password("sudo: a password is required\n"));
+        assert!(stderr_needs_sudo_password(
+            "sudo: a terminal is required to read the password; either use the -S option"
+        ));
+        assert!(stderr_needs_sudo_password(
+            "sudo: no tty present and no askpass program specified"
+        ));
+        assert!(!stderr_needs_sudo_password("nmap: command not found\n"));
+        assert!(!stderr_needs_sudo_password(""));
     }
 }

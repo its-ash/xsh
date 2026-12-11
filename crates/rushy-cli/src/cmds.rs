@@ -18,7 +18,7 @@ use rushy_core::Shell;
 use crate::agent_pane;
 use crate::app::{App, display_path, user_themes};
 use crate::cli::{AiCmd, BundleCmd, ConfigCmd, HistoryArgs, HistoryCmd};
-use crate::hud::{self, AgentChoice, Spinner, StepAction};
+use crate::hud::{self, AgentChoice, Spinner, StepAction, SudoAuth};
 use crate::pretty::{Pal, StepLog};
 
 // ---------------------------------------------------------------- config
@@ -580,6 +580,8 @@ pub(crate) struct CliHost<'a> {
     pub(crate) spinner: Option<Spinner>,
     /// Elapsed runtime of the last command.
     pub(crate) last_elapsed: Duration,
+    /// Whether the last step streamed live output in the terminal.
+    pub(crate) last_ran_live: bool,
     /// Every step so far, for the report at the end.
     pub(crate) steps: Vec<StepLog>,
 }
@@ -610,11 +612,13 @@ impl AgentHost for CliHost<'_> {
             StepAction::Run => Approval::Run,
             StepAction::AutoRest => {
                 self.ask_each = false;
+                let icon = if self.pal.is_ascii() { "*" } else { "◈" };
                 eprintln!(
                     "{}  {}",
                     self.pal.rail(),
-                    self.pal
-                        .cyber_bold("◈ Switched to Agent auto (safety guard active)")
+                    self.pal.cyber_bold(&format!(
+                        "{icon} Switched to Agent auto (safety guard & sudo prompts active)"
+                    ))
                 );
                 Approval::Run
             }
@@ -640,14 +644,82 @@ impl AgentHost for CliHost<'_> {
     }
 
     async fn run(&mut self, command: &str) -> CommandOutput {
+        let tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        let user = self
+            .shell
+            .state()
+            .var("USER")
+            .filter(|u| !u.is_empty())
+            .unwrap_or("sudo")
+            .to_owned();
+
+        let mut sudo_prompted = false;
+        if tty && hud::command_uses_sudo(command) && !hud::sudo_has_ticket().await {
+            sudo_prompted = true;
+            match hud::ensure_sudo_auth(&self.pal, &user).await {
+                SudoAuth::Authenticated => {}
+                SudoAuth::Declined => {
+                    self.last_elapsed = Duration::ZERO;
+                    self.last_ran_live = false;
+                    return CommandOutput {
+                        status: 1,
+                        stdout: String::new(),
+                        stderr: "sudo authentication declined by user\n".to_owned(),
+                    };
+                }
+                SudoAuth::Interrupted => {
+                    self.interrupted.store(true, Ordering::SeqCst);
+                    self.last_elapsed = Duration::ZERO;
+                    self.last_ran_live = false;
+                    return CommandOutput {
+                        status: 130,
+                        stdout: String::new(),
+                        stderr: "interrupted\n".to_owned(),
+                    };
+                }
+            }
+        }
+
         // Output streams live right here in the same terminal.
+        self.last_ran_live = true;
         eprint!("{}", self.pal.step_output_bar());
         let _ = std::io::stderr().flush();
         let started = Instant::now();
         self.busy.store(true, Ordering::SeqCst);
-        let out = agent_pane::run_logged(self.shell, command).await;
+        let mut out = agent_pane::run_logged(self.shell, command).await;
         self.busy.store(false, Ordering::SeqCst);
         self.last_elapsed = started.elapsed();
+
+        if !sudo_prompted
+            && tty
+            && out.status != 0
+            && !self.interrupted.load(Ordering::SeqCst)
+            && hud::stderr_needs_sudo_password(&out.stderr)
+        {
+            if !out.stderr.ends_with('\n') && !out.stderr.is_empty() {
+                eprintln!();
+            }
+            match hud::ensure_sudo_auth(&self.pal, &user).await {
+                SudoAuth::Authenticated => {
+                    eprint!("{}", self.pal.step_output_bar());
+                    let _ = std::io::stderr().flush();
+                    let retry_started = Instant::now();
+                    self.busy.store(true, Ordering::SeqCst);
+                    out = agent_pane::run_logged(self.shell, command).await;
+                    self.busy.store(false, Ordering::SeqCst);
+                    self.last_elapsed = retry_started.elapsed();
+                }
+                SudoAuth::Declined => {
+                    self.last_ran_live = false;
+                }
+                SudoAuth::Interrupted => {
+                    self.interrupted.store(true, Ordering::SeqCst);
+                    self.last_ran_live = false;
+                    out.status = 130;
+                }
+            }
+        }
+
         out
     }
 
@@ -655,7 +727,12 @@ impl AgentHost for CliHost<'_> {
         self.clear_thinking();
         match event {
             StepEvent::Thinking => {
-                self.spinner = Some(Spinner::start(&self.pal, "Thinking…"));
+                let label = if self.steps.is_empty() {
+                    "Synthesizing plan…"
+                } else {
+                    "Analyzing output…"
+                };
+                self.spinner = Some(Spinner::start(&self.pal, label));
             }
             StepEvent::Said { text } => eprint!("\n{}", self.pal.said(text)),
             StepEvent::Blocked {
@@ -690,16 +767,18 @@ impl AgentHost for CliHost<'_> {
                     },
                     output: StepLog::last_line(&output.stdout, &output.stderr),
                 });
-                if output.stdout.trim().is_empty() && output.stderr.trim().is_empty() {
-                    eprint!("{}", self.pal.card_no_output());
-                } else {
-                    let needs_nl = if output.stdout.is_empty() {
-                        !output.stderr.ends_with('\n')
+                if self.last_ran_live {
+                    if output.stdout.trim().is_empty() && output.stderr.trim().is_empty() {
+                        eprint!("{}", self.pal.card_no_output());
                     } else {
-                        !output.stdout.ends_with('\n')
-                    };
-                    if needs_nl {
-                        eprintln!();
+                        let needs_nl = if output.stdout.is_empty() {
+                            !output.stderr.ends_with('\n')
+                        } else {
+                            !output.stdout.ends_with('\n')
+                        };
+                        if needs_nl {
+                            eprintln!();
+                        }
                     }
                 }
                 eprint!("{}", self.pal.step_done(output.status, self.last_elapsed));
@@ -921,6 +1000,7 @@ pub async fn agent_goal_mode(app: &mut App, goal: &str, mode: AgentMode) -> Resu
         pal: pal.clone(),
         spinner: None,
         last_elapsed: Duration::ZERO,
+        last_ran_live: false,
         steps: Vec::new(),
     };
     let finished = {

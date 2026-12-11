@@ -743,6 +743,7 @@ pub async fn run(app: &mut App, goal: &str, auto: bool, model: Option<&str>) -> 
         pal: pal.clone(),
         spinner: None,
         last_elapsed: Duration::ZERO,
+        last_ran_live: false,
         steps: Vec::new(),
     };
     let mut run = Run {
