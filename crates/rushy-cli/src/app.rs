@@ -21,7 +21,7 @@ use rushy_tui::Theme;
 pub const EXTRA_BUILTINS: &[(&str, &str)] = &[
     (
         "ai",
-        "AI helpers: ai [--model M] explain|fix|suggest|agent [--auto]|claude [--auto]|status",
+        "AI agent & helpers: ai <prompt> (Ask agent / Agent auto) | explain|fix|suggest|agent [--auto]|claude [--auto]|status",
     ),
     (
         "bundle",

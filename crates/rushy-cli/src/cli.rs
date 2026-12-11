@@ -70,7 +70,7 @@ pub enum Sub {
     /// Install, remove, and inspect bundles.
     #[command(subcommand)]
     Bundle(BundleCmd),
-    /// AI helpers: `ai <question or command>` explains; also fix, suggest, agent, claude.
+    /// AI helpers: `ai <prompt>` lets you pick Ask agent or Agent auto; also explain, fix, suggest, agent, claude.
     Ai(AiArgs),
     /// Show, search, export, and manage the encrypted command history.
     History(HistoryArgs),
@@ -294,7 +294,7 @@ pub enum AiCmd {
     },
     /// Show which provider and model are configured.
     Status,
-    /// `ai <text>`: any other text is explained, like `ai explain <text>`.
+    /// `ai <prompt>`: asks whether to run Ask agent or Agent auto, then performs the task.
     #[command(external_subcommand)]
     Ask(Vec<String>),
 }
@@ -386,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_text_without_subcommand_is_explain() -> Result<(), clap::Error> {
+    fn ai_text_without_subcommand_parses_as_ask() -> Result<(), clap::Error> {
         let cli = Cli::try_parse_from(["xsh", "ai", "what does", "tar", "-xzf", "do?"])?;
         let Some(Sub::Ai(AiArgs {
             cmd: AiCmd::Ask(words),

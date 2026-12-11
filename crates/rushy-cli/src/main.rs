@@ -16,6 +16,7 @@ mod cmds;
 mod exec;
 mod highlight;
 mod hist;
+mod hud;
 mod keys;
 mod man;
 mod mcp;

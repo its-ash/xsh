@@ -35,15 +35,6 @@ pub fn set_title(title: &str) {
     emit(&format!("\x1b]0;{}\x07", clean(title)));
 }
 
-/// Asks `xsh.app` for an agent pane to the right, connected to `socket`.
-pub fn agent_split(token: &str, socket: &Path) {
-    emit(&format!(
-        "\x1b]7741;split;{};{}\x07",
-        clean(token),
-        clean(&socket.to_string_lossy())
-    ));
-}
-
 /// Before the prompt: report the directory, set the title, and mark the prompt.
 pub fn prompt_start(cwd: &Path, host: &str) {
     let dir = cwd.to_string_lossy();

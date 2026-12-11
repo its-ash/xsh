@@ -56,6 +56,7 @@ fn fg(c: Ui) -> Style {
 struct Glyphs {
     h: &'static str,
     v: &'static str,
+    rail: &'static str,
     tl: &'static str,
     tr: &'static str,
     bl: &'static str,
@@ -68,11 +69,16 @@ struct Glyphs {
     bullet: &'static str,
     ok: &'static str,
     fail: &'static str,
+    diamond: &'static str,
+    arrow: &'static str,
+    prompt: &'static str,
+    skip: &'static str,
 }
 
 const UNICODE: Glyphs = Glyphs {
     h: "─",
     v: "│",
+    rail: "┃",
     tl: "╭",
     tr: "╮",
     bl: "╰",
@@ -85,11 +91,16 @@ const UNICODE: Glyphs = Glyphs {
     bullet: "•",
     ok: "✓",
     fail: "✗",
+    diamond: "◈",
+    arrow: "▸",
+    prompt: "❯",
+    skip: "○",
 };
 
 const ASCII: Glyphs = Glyphs {
     h: "-",
     v: "|",
+    rail: "|",
     tl: "+",
     tr: "+",
     bl: "+",
@@ -102,6 +113,10 @@ const ASCII: Glyphs = Glyphs {
     bullet: "*",
     ok: "ok",
     fail: "x",
+    diamond: "*",
+    arrow: ">",
+    prompt: ">",
+    skip: "-",
 };
 
 /// Colors and glyphs for AI output.
@@ -109,7 +124,10 @@ const ASCII: Glyphs = Glyphs {
 pub struct Pal {
     g: Glyphs,
     color: bool,
+    ascii: bool,
     accent: Style,
+    cyber: Style,
+    border: Style,
     ok: Style,
     err: Style,
     dim: Style,
@@ -128,7 +146,10 @@ impl Pal {
         Self {
             g: if ascii { ASCII } else { UNICODE },
             color: false,
+            ascii,
             accent: Style::new(),
+            cyber: Style::new(),
+            border: Style::new(),
             ok: Style::new(),
             err: Style::new(),
             dim: Style::new(),
@@ -142,14 +163,35 @@ impl Pal {
     pub fn new(theme: &Theme, ascii: bool, color: bool, width: usize) -> Self {
         let mut p = Self::plain(ascii, width);
         if color && !theme.plain {
+            let cyan = theme
+                .ansi
+                .get(6)
+                .copied()
+                .filter(|c| !matches!(c, Ui::Reset))
+                .or_else(|| (!matches!(theme.cursor, Ui::Reset)).then_some(theme.cursor))
+                .unwrap_or(theme.accent);
+            let muted = theme
+                .ansi
+                .get(8)
+                .copied()
+                .filter(|c| !matches!(c, Ui::Reset))
+                .map_or_else(|| fg(theme.foreground).dimmed(), fg);
             p.color = true;
             p.accent = fg(theme.accent);
+            p.cyber = fg(cyan);
+            p.border = muted;
             p.ok = fg(theme.success);
             p.err = fg(theme.error);
             p.dim = fg(theme.foreground).dimmed();
             p.code = fg(theme.prompt_path);
         }
         p
+    }
+
+    /// Whether ASCII / screen-reader mode is enabled.
+    #[must_use]
+    pub const fn is_ascii(&self) -> bool {
+        self.ascii
     }
 
     /// The palette for the current process: the app's theme and settings,
@@ -185,8 +227,103 @@ impl Pal {
         self.paint(self.dim, text)
     }
 
+    /// Cyber-accented text for HUD telemetry, headers, and spinners.
+    #[must_use]
+    pub fn cyber(&self, text: &str) -> String {
+        self.paint(self.cyber, text)
+    }
+
+    /// Bold cyber-accented text.
+    #[must_use]
+    pub fn cyber_bold(&self, text: &str) -> String {
+        self.paint(self.cyber.bold(), text)
+    }
+
+    /// Highlighted active choice pill for interactive pickers.
+    #[must_use]
+    pub fn selected(&self, text: &str) -> String {
+        if self.color {
+            self.cyber.bold().reverse().paint(text).to_string()
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// The vertical timeline rail prefix (`┃` or `|`).
+    #[must_use]
+    pub fn rail(&self) -> String {
+        self.paint(self.border, self.g.rail)
+    }
+
+    /// Formats a step duration such as `0.14s` or `1m02s`.
+    #[must_use]
+    pub fn fmt_elapsed(d: std::time::Duration) -> String {
+        let secs = d.as_secs_f64();
+        if secs < 60.0 {
+            format!("{secs:.2}s")
+        } else {
+            let s = d.as_secs();
+            format!("{}m{:02}s", s / 60, s % 60)
+        }
+    }
+
     fn rule(&self, n: usize) -> String {
         self.g.h.repeat(n)
+    }
+
+    /// Full-width framed header bar: `╭─ <left> ──── <right> ─╮`.
+    fn hud_header_line(&self, left: &str, left_w: usize, right: &str, right_w: usize) -> String {
+        let g = &self.g;
+        let total = self.width;
+        let used = 4 + left_w + right_w;
+        let fill = total.saturating_sub(used).max(1);
+        format!(
+            "{}{}{}{}{}{}",
+            self.paint(self.border, &format!("{}{}", g.tl, g.h)),
+            left,
+            self.paint(self.border, &self.rule(fill)),
+            right,
+            self.paint(self.border, g.h),
+            self.paint(self.border, g.tr),
+        )
+    }
+
+    /// Full-width open-right divider: `├─ <label> ────╯`.
+    fn hud_divider_open(&self, label: &str) -> String {
+        let g = &self.g;
+        let title = format!(" {label} ");
+        let fill = self.width.saturating_sub(width(&title) + 3).max(4);
+        format!(
+            "{}{}{}{}\n",
+            self.paint(self.border, &format!("{}{}", g.lt, g.h)),
+            self.paint(self.cyber.bold(), &title),
+            self.paint(self.border, &self.rule(fill)),
+            self.paint(self.border, g.br),
+        )
+    }
+
+    /// Full-width closed bottom border: `╰──────────────╯`.
+    fn hud_bottom_closed(&self) -> String {
+        let g = &self.g;
+        let fill = self.width.saturating_sub(2).max(4);
+        format!(
+            "{}{}{}\n",
+            self.paint(self.border, g.bl),
+            self.paint(self.border, &self.rule(fill)),
+            self.paint(self.border, g.br),
+        )
+    }
+
+    /// Padded row inside a closed HUD box: `│  <content><pad> │`.
+    fn hud_box_row(&self, styled_content: &str, content_w: usize) -> String {
+        let g = &self.g;
+        let inner = self.width.saturating_sub(4).max(16);
+        let pad = " ".repeat(inner.saturating_sub(content_w));
+        format!(
+            "{} {styled_content}{pad} {}\n",
+            self.paint(self.border, g.v),
+            self.paint(self.border, g.v),
+        )
     }
 
     // ------------------------------------------------------------ bubble
@@ -224,10 +361,16 @@ impl Pal {
         out
     }
 
-    /// The end of an agent run: the question, the answer, and a table of
-    /// every step with its result.
+    /// The end of an agent run: status banner, answer, and step telemetry table.
     #[must_use]
-    pub fn agent_report(&self, question: &str, answer: &str, steps: &[StepLog]) -> String {
+    pub fn agent_report(
+        &self,
+        question: &str,
+        answer: &str,
+        steps: &[StepLog],
+        elapsed: Option<std::time::Duration>,
+        completed: bool,
+    ) -> String {
         let mut md = format!(
             "### Question\n{}\n\n### Answer\n{}\n",
             question.trim(),
@@ -246,7 +389,357 @@ impl Pal {
                 );
             }
         }
-        self.bubble(&md, "xsh agent")
+        let inner = self.width.saturating_sub(4).max(16);
+        let mut lines = markdown(&md, inner, self);
+        while lines.last().is_some_and(|(_, w)| *w == 0) {
+            lines.pop();
+        }
+        if lines.is_empty() {
+            lines.push((String::new(), 0));
+        }
+        let g = &self.g;
+        let title_plain = if completed {
+            format!(" {} XSH AGENT // COMPLETE ", g.diamond)
+        } else {
+            format!(" {} XSH AGENT // STOPPED ", g.diamond)
+        };
+        let status_mark = if completed { g.ok } else { g.fail };
+        let meta_plain = match elapsed {
+            Some(d) => format!(
+                " {} step(s) · {} · {} ",
+                steps.len(),
+                Self::fmt_elapsed(d),
+                status_mark
+            ),
+            None => format!(" {} step(s) · {} ", steps.len(), status_mark),
+        };
+        let min_w = width(&title_plain) + width(&meta_plain) + 1;
+        let w = lines
+            .iter()
+            .map(|(_, lw)| *lw)
+            .max()
+            .unwrap_or(0)
+            .max(min_w)
+            .min(inner.max(min_w));
+        let border = |s: &str| self.paint(self.border, s);
+        let title_style = if completed {
+            self.cyber.bold()
+        } else {
+            self.err.bold()
+        };
+        let meta_style = if completed { self.ok } else { self.err };
+        let fill = w
+            .saturating_sub(width(&title_plain) + width(&meta_plain))
+            .max(1);
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{}{}{}{}{}{}",
+            border(&format!("{}{}", g.tl, g.h)),
+            self.paint(title_style, &title_plain),
+            border(&self.rule(fill)),
+            self.paint(meta_style, &meta_plain),
+            border(g.h),
+            border(g.tr),
+        );
+        for (line, lw) in &lines {
+            let pad = " ".repeat(w.saturating_sub(*lw));
+            let _ = writeln!(out, "{} {line}{pad} {}", border(g.v), border(g.v));
+        }
+        let _ = writeln!(
+            out,
+            "{}{}{}",
+            border(g.bl),
+            border(&self.rule(w + 2)),
+            border(g.br)
+        );
+        out
+    }
+
+    // ------------------------------------------------------------ futuristic HUD
+
+    /// Mission header printed once at the start of an agent run in this terminal.
+    #[must_use]
+    pub fn agent_banner(&self, goal: &str, auto: bool, max_steps: usize, env_line: &str) -> String {
+        let g = &self.g;
+        let title_plain = format!(" {} XSH AGENT ", g.diamond);
+        let badge_plain = if auto {
+            format!(" AUTO · 0/{max_steps} ")
+        } else {
+            format!(" ASK · 0/{max_steps} ")
+        };
+        let badge_style = if auto {
+            self.cyber.bold()
+        } else {
+            self.accent.bold()
+        };
+        let mut out = String::from("\n");
+        let _ = writeln!(
+            out,
+            "{}",
+            self.hud_header_line(
+                &self.paint(self.cyber.bold(), &title_plain),
+                width(&title_plain),
+                &self.paint(badge_style, &badge_plain),
+                width(&badge_plain),
+            )
+        );
+        let inner = self.width.saturating_sub(4).max(16);
+        let goal_w = inner.saturating_sub(3).max(12);
+        for (idx, line) in wrap(&spans(goal.trim()), goal_w).iter().enumerate() {
+            let (text, lw) = self.styled(line);
+            let prefix = if idx == 0 {
+                format!(" {} ", self.paint(self.accent.bold(), g.prompt))
+            } else {
+                "   ".to_owned()
+            };
+            out.push_str(&self.hud_box_row(&format!("{prefix}{}", self.bold(&text)), lw + 3));
+        }
+        if !env_line.is_empty() {
+            let trimmed = truncate(env_line, inner.saturating_sub(1));
+            let lw = width(&trimmed);
+            out.push_str(&self.hud_box_row(&format!(" {}", self.dim(&trimmed)), lw + 1));
+        }
+        out.push_str(&self.hud_bottom_closed());
+        out
+    }
+
+    /// Top of a futuristic step card with step counter and safety badge.
+    #[must_use]
+    pub fn step_head(
+        &self,
+        step: usize,
+        limit: Option<usize>,
+        command: &str,
+        reason: &str,
+        blocked: bool,
+    ) -> String {
+        let g = &self.g;
+        let label = match limit {
+            Some(max) => format!(" {} STEP {step:02}/{max:02} ", g.arrow),
+            None => format!(" {} STEP {step:02} ", g.arrow),
+        };
+        let (badge_plain, badge_style) = if blocked {
+            (" BLOCKED ".to_owned(), self.err.bold())
+        } else {
+            (format!(" GUARD {} ", g.ok), self.ok.bold())
+        };
+        let mut out = String::from("\n");
+        let _ = writeln!(
+            out,
+            "{}",
+            self.hud_header_line(
+                &self.paint(self.cyber.bold(), &label),
+                width(&label),
+                &self.paint(badge_style, &badge_plain),
+                width(&badge_plain),
+            )
+        );
+        let inner = self.width.saturating_sub(4).max(16);
+        let cmd_clean = strip_ansi(command);
+        let cmd_toks: Vec<Tok> = cmd_clean
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, w)| Tok {
+                text: w.to_owned(),
+                kind: Kind::Code,
+                space: i > 0,
+            })
+            .collect();
+        let cmd_lines = wrap(&cmd_toks, inner.saturating_sub(3).max(12));
+        for (i, line) in cmd_lines.iter().enumerate() {
+            let (text, lw) = self.styled(line);
+            let lead = if i == 0 {
+                format!(" {} ", self.paint(self.cyber.bold(), "$"))
+            } else {
+                "   ".to_owned()
+            };
+            out.push_str(&self.hud_box_row(&format!("{lead}{}", self.bold(&text)), lw + 3));
+        }
+        if !reason.is_empty() {
+            for line in wrap(&spans(reason), inner.saturating_sub(3).max(12)) {
+                let (text, lw) = self.styled(&line);
+                out.push_str(
+                    &self.hud_box_row(&format!("   {}", self.paint(self.dim, &text)), lw + 3),
+                );
+            }
+        }
+        out
+    }
+
+    /// Open-right divider before live command output in the same terminal.
+    #[must_use]
+    pub fn step_output_bar(&self) -> String {
+        self.hud_divider_open("LIVE OUTPUT")
+    }
+
+    /// Open-right divider before the interactive approval action bar.
+    #[must_use]
+    pub fn step_action_bar(&self) -> String {
+        self.hud_divider_open("APPROVAL")
+    }
+
+    /// Footer after a command completes, showing status and elapsed duration.
+    #[must_use]
+    pub fn step_done(&self, status: i32, elapsed: std::time::Duration) -> String {
+        let g = &self.g;
+        let dur = Self::fmt_elapsed(elapsed);
+        let (badge, style) = if status == 0 {
+            (format!(" {} exit 0 · {dur} ", g.ok), self.ok.bold())
+        } else {
+            (
+                format!(" {} exit {status} · {dur} ", g.fail),
+                self.err.bold(),
+            )
+        };
+        let fill = self.width.saturating_sub(width(&badge) + 2).max(4);
+        format!(
+            "{}{}{}\n",
+            self.paint(self.border, &format!("{}{}", g.bl, g.h)),
+            self.paint(style, &badge),
+            self.paint(self.border, &self.rule(fill)),
+        )
+    }
+
+    /// Footer for a skipped, aborted, or refused step.
+    #[must_use]
+    pub fn step_note(&self, failed: bool, note: &str) -> String {
+        let g = &self.g;
+        let mark = if failed { g.fail } else { g.skip };
+        let style = if failed { self.err.bold() } else { self.dim };
+        let label = format!(" {mark} {note} ");
+        let fill = self.width.saturating_sub(width(&label) + 2).max(4);
+        format!(
+            "{}{}{}\n",
+            self.paint(self.border, &format!("{}{}", g.bl, g.h)),
+            self.paint(style, &label),
+            self.paint(self.border, &self.rule(fill)),
+        )
+    }
+
+    /// Renders the inline 2-mode selector (`Ask agent` vs `Agent auto`).
+    /// Returns `(rendered_text, line_count)` with every line within `self.width`.
+    #[must_use]
+    pub fn mode_picker_frame(&self, prompt: &str, selected: usize) -> (String, usize) {
+        let g = &self.g;
+        let box_w = self.width.clamp(36, 76);
+        let inner = box_w.saturating_sub(4).max(16);
+        let border = |s: &str| self.paint(self.border, s);
+        let mut lines: Vec<String> = Vec::new();
+
+        let title_plain = format!(" {} XSH // AI ", g.diamond);
+        let fill = box_w.saturating_sub(width(&title_plain) + 3).max(2);
+        lines.push(format!(
+            "{}{}{}{}",
+            border(&format!("{}{}", g.tl, g.h)),
+            self.paint(self.cyber.bold(), &title_plain),
+            border(&self.rule(fill)),
+            border(g.tr),
+        ));
+
+        let prompt_lines = wrap(&spans(prompt.trim()), inner.saturating_sub(3).max(12));
+        for (i, tok_line) in prompt_lines.iter().take(2).enumerate() {
+            let (text, lw) = self.styled(tok_line);
+            let prefix = if i == 0 {
+                format!(" {} ", self.paint(self.accent.bold(), g.prompt))
+            } else {
+                "   ".to_owned()
+            };
+            let pad = " ".repeat(inner.saturating_sub(lw + 3));
+            lines.push(format!(
+                "{} {prefix}{}{pad} {}",
+                border(g.v),
+                self.bold(&text),
+                border(g.v)
+            ));
+        }
+
+        let div_plain = " SELECT MODE ";
+        let div_fill = box_w.saturating_sub(width(div_plain) + 3).max(2);
+        lines.push(format!(
+            "{}{}{}{}",
+            border(&format!("{}{}", g.lt, g.h)),
+            self.paint(self.dim, div_plain),
+            border(&self.rule(div_fill)),
+            border(g.rt),
+        ));
+
+        let choices = [
+            ("[1] Ask agent", "Approve each command before it runs"),
+            ("[2] Agent auto", "Autopilot · safety guard active"),
+        ];
+        for (idx, (name, desc)) in choices.iter().enumerate() {
+            let active = idx == selected;
+            let cursor = if active { g.arrow } else { " " };
+            let pill = format!(" {name:<14} ");
+            let pill_w = width(&pill);
+            let desc_room = inner.saturating_sub(pill_w + 4);
+            let desc_fit = if desc_room >= 6 {
+                format!(" {}", truncate(desc, desc_room))
+            } else {
+                String::new()
+            };
+            let row_w = 3 + pill_w + width(&desc_fit);
+            let pad = " ".repeat(inner.saturating_sub(row_w));
+            let content = if active {
+                format!(
+                    " {} {}{}",
+                    self.paint(self.ok.bold(), cursor),
+                    self.selected(&pill),
+                    self.paint(Style::new(), &desc_fit)
+                )
+            } else {
+                format!("   {}{}", self.dim(&pill), self.dim(&desc_fit))
+            };
+            lines.push(format!("{} {content}{pad} {}", border(g.v), border(g.v)));
+        }
+
+        let hint = if self.ascii {
+            " up/down · 1/2 · Enter · Esc "
+        } else {
+            " ↑↓ move · 1/2 pick · Enter · Esc "
+        };
+        let hint_fit = truncate(hint, box_w.saturating_sub(4));
+        let bot_fill = box_w.saturating_sub(width(&hint_fit) + 3).max(1);
+        lines.push(format!(
+            "{}{}{}{}",
+            border(&format!("{}{}", g.bl, g.h)),
+            self.dim(&hint_fit),
+            border(&self.rule(bot_fill)),
+            border(g.br),
+        ));
+
+        let count = lines.len();
+        (lines.join("\n"), count)
+    }
+
+    /// Renders a single-line interactive approval bar (`Run / Skip / Auto / Abort`).
+    #[must_use]
+    pub fn action_bar_line(&self, selected: usize) -> String {
+        let g = &self.g;
+        let items = ["[Y] Run", "[N] Skip", "[F] Auto rest", "[Q] Abort"];
+        let mut parts = Vec::with_capacity(items.len());
+        for (i, label) in items.iter().enumerate() {
+            if i == selected {
+                parts.push(format!(
+                    "{} {}",
+                    self.paint(self.ok.bold(), g.arrow),
+                    self.selected(&format!(" {label} "))
+                ));
+            } else {
+                parts.push(format!("  {}", self.dim(label)));
+            }
+        }
+        format!(
+            "{}  {}  {}",
+            self.rail(),
+            parts.join("  "),
+            self.dim(if self.ascii {
+                "(<-/-> Enter)"
+            } else {
+                "(←→ Enter)"
+            })
+        )
     }
 
     fn mascot(&self, who: &str) -> String {
@@ -265,131 +758,10 @@ impl Pal {
         )
     }
 
-    // ------------------------------------------------------------ step cards
-
-    /// `╭─ title ────` on its own line.
-    fn card_top(&self, title: &str) -> String {
-        let g = &self.g;
-        let title = format!(" {title} ");
-        let rest = self.width.saturating_sub(width(&title) + 2).min(40);
-        format!(
-            "\n{}{}{}\n",
-            self.paint(self.accent, &format!("{}{}", g.tl, g.h)),
-            self.paint(self.accent.bold(), &title),
-            self.paint(self.accent, &self.rule(rest))
-        )
-    }
-
-    /// The question an agent run starts with, before any task.
-    #[must_use]
-    pub fn question(&self, goal: &str) -> String {
-        let mut out = self.card_top("Question");
-        let bar = self.paint(self.accent, self.g.v);
-        for line in wrap(&spans(goal.trim()), self.width.saturating_sub(4).max(16)) {
-            let (text, _) = self.styled(&line);
-            let _ = writeln!(out, "{bar} {}", self.bold(&text));
-        }
-        let _ = writeln!(
-            out,
-            "{}",
-            self.paint(self.accent, &format!("{}{}", self.g.bl, self.rule(20)))
-        );
-        out
-    }
-
-    /// The top of a task card: the task number, the command, and why.
-    #[must_use]
-    pub fn card_head(&self, step: usize, command: &str, reason: &str) -> String {
-        let g = &self.g;
-        let mut out = self.card_top(&format!("Task {step}"));
-        let bar = self.paint(self.accent, g.v);
-        let _ = writeln!(
-            out,
-            "{bar} {} {}",
-            self.paint(self.dim, "$"),
-            self.paint(self.code.bold(), command)
-        );
-        if !reason.is_empty() {
-            let wrapped = wrap(&spans(reason), self.width.saturating_sub(4).max(16));
-            for line in wrapped {
-                let (text, _) = self.styled(&line);
-                let _ = writeln!(out, "{bar} {}", self.paint(self.dim, &text));
-            }
-        }
-        out
-    }
-
-    /// The line between a task's command and its response (the output).
-    #[must_use]
-    pub fn card_response(&self) -> String {
-        format!(
-            "{} {}\n",
-            self.paint(self.accent, &format!("{}{}", self.g.lt, self.g.h)),
-            self.paint(self.accent.bold(), "Response")
-        )
-    }
-
-    /// Shown under "Response" when the command printed nothing.
+    /// Shown under `LIVE OUTPUT` when the command printed nothing.
     #[must_use]
     pub fn card_no_output(&self) -> String {
-        format!(
-            "{} {}\n",
-            self.paint(self.accent, self.g.v),
-            self.dim("(no output)")
-        )
-    }
-
-    /// The last lines of `output`, shown in the card when the command ran
-    /// somewhere else (the agent pane), so its output is not on this screen.
-    #[must_use]
-    pub fn card_preview(&self, output: &str, max_lines: usize) -> String {
-        let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
-        if lines.is_empty() {
-            return String::new();
-        }
-        let bar = self.paint(self.accent, self.g.v);
-        let mut out = String::new();
-        let skipped = lines.len().saturating_sub(max_lines);
-        if skipped > 0 {
-            let _ = writeln!(
-                out,
-                "{bar} {}",
-                self.dim(&format!("… {skipped} more line(s)"))
-            );
-        }
-        let room = self.width.saturating_sub(4).max(16);
-        for l in &lines[skipped..] {
-            let clean = strip_ansi(l);
-            let _ = writeln!(out, "{bar} {}", self.dim(&truncate(&clean, room)));
-        }
-        out
-    }
-
-    /// The bottom of a step card with the exit status.
-    #[must_use]
-    pub fn card_status(&self, status: i32) -> String {
-        let g = &self.g;
-        let corner = self.paint(self.accent, &format!("{}{}", g.bl, g.h));
-        if status == 0 {
-            format!(
-                "{corner} {}\n",
-                self.paint(self.ok, &format!("{} exit 0", g.ok))
-            )
-        } else {
-            format!(
-                "{corner} {}\n",
-                self.paint(self.err, &format!("{} exit {status}", g.fail))
-            )
-        }
-    }
-
-    /// The bottom of a step card with a note (refused, skipped).
-    #[must_use]
-    pub fn card_note(&self, failed: bool, note: &str) -> String {
-        let g = &self.g;
-        let corner = self.paint(self.accent, &format!("{}{}", g.bl, g.h));
-        let style = if failed { self.err } else { self.dim };
-        format!("{corner} {}\n", self.paint(style, note))
+        format!("{}  {}\n", self.rail(), self.dim("(no output)"))
     }
 
     /// `text` (Markdown) rendered for the terminal, ending in a newline.
@@ -423,8 +795,17 @@ impl Pal {
     #[must_use]
     pub fn said(&self, text: &str) -> String {
         let mut out = String::new();
-        for (line, _) in markdown(text, self.width.saturating_sub(2).max(16), self) {
-            let _ = writeln!(out, "{} {line}", self.paint(self.accent, "›"));
+        let rail = self.rail();
+        let icon = self.paint(self.cyber.bold(), self.g.diamond);
+        for (idx, (line, _)) in markdown(text, self.width.saturating_sub(5).max(16), self)
+            .into_iter()
+            .enumerate()
+        {
+            if idx == 0 {
+                let _ = writeln!(out, "{rail}  {icon} {line}");
+            } else {
+                let _ = writeln!(out, "{rail}    {line}");
+            }
         }
         out
     }
@@ -1012,18 +1393,24 @@ mod tests {
     }
 
     #[test]
-    fn bubble_and_cards() {
-        let pal = Pal::plain(true, 40);
+    fn bubble_and_hud_cards() {
+        let pal = Pal::plain(true, 56);
         let b = pal.bubble("hello **there**", "xsh");
         assert!(
             b.starts_with("+--------------+\n| hello there  |\n+--------------+\n"),
             "{b}"
         );
         assert!(b.contains("|o_o|  xsh\n"));
-        assert_eq!(pal.card_status(0), "+- ok exit 0\n");
-        assert_eq!(pal.card_status(2), "+- x exit 2\n");
-        let p = pal.card_preview("a\n\x1b[31mred\x1b[0m\nc\nd", 2);
-        assert_eq!(p, "| … 2 more line(s)\n| c\n| d\n");
+        assert!(
+            pal.step_done(0, std::time::Duration::from_millis(140))
+                .starts_with("+- ok exit 0 · 0.14s ")
+        );
+        assert!(
+            pal.step_done(2, std::time::Duration::from_millis(50))
+                .starts_with("+- x exit 2 · 0.05s ")
+        );
+        assert!(pal.step_note(false, "skipped").starts_with("+- - skipped "));
+        assert!(pal.step_note(true, "aborted").starts_with("+- x aborted "));
         assert_eq!(strip_ansi("\x1b[1mbold\x1b[0m\tx"), "bold    x");
         assert_eq!(
             strip_ansi("\x1b]0;evil title\x07ok\x1b]8;;https://x\x1b\\link"),
@@ -1032,19 +1419,53 @@ mod tests {
     }
 
     #[test]
-    fn question_then_task_then_response() {
-        let pal = Pal::plain(false, 60);
-        let q = pal.question("check my router");
-        assert!(q.starts_with("\n╭─ Question ─"), "{q}");
-        assert!(q.contains("\n│ check my router\n╰─"), "{q}");
-        let head = pal.card_head(1, "route -n get default", "find the gateway");
-        assert!(head.starts_with("\n╭─ Task 1 ─"), "{head}");
-        assert!(
-            head.contains("│ $ route -n get default\n│ find the gateway\n"),
-            "{head}"
+    fn banner_step_cards_and_mode_picker_align_cleanly() {
+        let pal = Pal::plain(false, 68);
+        let banner = pal.agent_banner(
+            "check my router",
+            false,
+            10,
+            "~/code · ollama/test · guard: rules",
         );
-        assert_eq!(pal.card_response(), "├─ Response\n");
-        assert_eq!(pal.card_no_output(), "│ (no output)\n");
+        assert!(banner.contains("XSH AGENT"), "{banner}");
+        assert!(banner.contains("ASK · 0/10"), "{banner}");
+        assert!(banner.contains("check my router"), "{banner}");
+        for line in banner.trim().lines() {
+            assert_eq!(width(line), 68, "banner width mismatch: {line:?}");
+        }
+
+        let head = pal.step_head(
+            1,
+            Some(10),
+            "route -n get default",
+            "find the gateway",
+            false,
+        );
+        assert!(head.contains("STEP 01/10"), "{head}");
+        assert!(head.contains("GUARD ✓"), "{head}");
+        assert!(head.contains("$ route -n get default"), "{head}");
+        assert!(head.contains("find the gateway"), "{head}");
+        for line in head.trim().lines() {
+            assert_eq!(width(line), 68, "step_head width mismatch: {line:?}");
+        }
+        assert!(pal.step_output_bar().contains("LIVE OUTPUT"));
+        assert!(pal.step_action_bar().contains("APPROVAL"));
+        assert_eq!(pal.card_no_output(), "┃  (no output)\n");
+
+        let (picker, rows) = pal.mode_picker_frame("find large files", 1);
+        assert_eq!(picker.lines().count(), rows);
+        assert!(picker.contains("[1] Ask agent"), "{picker}");
+        assert!(picker.contains("[2] Agent auto"), "{picker}");
+        let expected_w = width(picker.lines().next().unwrap_or_default());
+        for line in picker.lines() {
+            assert_eq!(width(line), expected_w, "picker width mismatch: {line:?}");
+        }
+
+        let bar = pal.action_bar_line(0);
+        assert!(
+            bar.contains("[Y] Run") && bar.contains("[F] Auto rest"),
+            "{bar}"
+        );
     }
 
     #[test]
@@ -1062,8 +1483,10 @@ mod tests {
                 output: String::new(),
             },
         ];
-        let r = pal.agent_report("which router?", "**TP-Link**", &steps);
+        let r = pal.agent_report("which router?", "**TP-Link**", &steps, None, true);
         let lines: Vec<&str> = r.lines().collect();
+        assert!(lines[0].contains("XSH AGENT // COMPLETE"), "{r}");
+        assert!(lines[0].contains("2 step(s)"), "{r}");
         assert_eq!(lines[1].trim_matches(['│', ' ']), "Question");
         assert!(r.contains("│ which router?"), "{r}");
         assert!(r.contains("│ TP-Link"), "{r}");
@@ -1075,7 +1498,6 @@ mod tests {
             "the pipe in the command stays in one cell: {r}"
         );
         assert!(r.contains("│ 2 │ ls *.txt"), "globs are not italics: {r}");
-        assert!(r.contains("xsh agent"));
         assert_eq!(cells(r"| a \| b | c |"), ["a | b", "c"]);
     }
 }

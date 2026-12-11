@@ -4,7 +4,7 @@ use std::io::{IsTerminal as _, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
@@ -15,9 +15,10 @@ use rushy_ai::{Assistant, ChatMessage, Failure, Settings, Verdict};
 use rushy_bundles::{Effects, Installed, Manifest};
 use rushy_core::Shell;
 
-use crate::agent_pane::{self, Link};
-use crate::app::{App, user_themes};
+use crate::agent_pane;
+use crate::app::{App, display_path, user_themes};
 use crate::cli::{AiCmd, BundleCmd, ConfigCmd, HistoryArgs, HistoryCmd};
+use crate::hud::{self, AgentChoice, Spinner, StepAction};
 use crate::pretty::{Pal, StepLog};
 
 // ---------------------------------------------------------------- config
@@ -529,7 +530,11 @@ pub async fn suggest(app: &mut App, text: &str, allow_insert: bool) -> Result<Ch
     let rt = app.ai()?;
     let ctx = app.ai_context(&rt.cfg).await;
     let assistant = Assistant::new(&*rt.provider, Settings::from(&rt.cfg));
-    let s = until_interrupt(assistant.suggest(text, &ctx)).await??;
+    let pal = Pal::for_app(app);
+    let mut spin = Spinner::start(&pal, "Thinking…");
+    let res = until_interrupt(assistant.suggest(text, &ctx)).await;
+    spin.stop();
+    let s = res??;
     app.save_transcript(
         "suggest",
         rt.provider.name(),
@@ -538,7 +543,6 @@ pub async fn suggest(app: &mut App, text: &str, allow_insert: bool) -> Result<Ch
             ChatMessage::assistant(format!("{} -- {}", s.command, s.explanation), Vec::new()),
         ],
     );
-    let pal = Pal::for_app(app);
     if s.command.trim().is_empty() {
         print!("{}", pal.answer(&format!("no command: {}", s.explanation)));
         return Ok(Choice::Cancel);
@@ -547,107 +551,111 @@ pub async fn suggest(app: &mut App, text: &str, allow_insert: bool) -> Result<Ch
     Ok(confirm(&assistant, &ctx, &s.command, allow_insert).await)
 }
 
-/// The terminal side of an agent run: step cards, approvals, and the shell
-/// (or the app's right pane) that runs each command. `ai agent` and
-/// `ai claude` share it.
+/// How an agent run handles step approvals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentMode {
+    /// Ask before every command (ignores `autopilot` default).
+    Ask,
+    /// Autopilot: run commands without prompting (safety guard stays on).
+    Auto,
+    /// Use the user's configured default in `ai.toml`.
+    ConfigDefault,
+}
+
+/// The terminal side of an agent run: futuristic step cards, inline approvals,
+/// live animated thinking indicator, and command execution in this terminal.
+/// `ai agent`, `ai <prompt>`, and `ai claude` share it.
 pub(crate) struct CliHost<'a> {
     pub(crate) shell: &'a mut Shell,
     pub(crate) ask_each: bool,
-    /// The right pane in `xsh.app`. Without it, commands run in this pane.
-    pub(crate) link: Option<Link>,
-    /// The right pane closed during the run.
-    pub(crate) pane_closed: bool,
-    /// A command runs in this pane, so Ctrl-C reaches it first.
+    /// Step cap shown in step headers (`01/10`, `01/50`).
+    pub(crate) limit: Option<usize>,
+    /// A command runs in this terminal, so Ctrl-C reaches it first.
     pub(crate) busy: Arc<AtomicBool>,
-    /// The user pressed Ctrl-C during a command in this pane.
+    /// The user pressed Ctrl-C during a command in this terminal.
     pub(crate) interrupted: Arc<AtomicBool>,
-    /// Colors, glyphs, and width for the step cards.
+    /// Colors, glyphs, and width for the HUD.
     pub(crate) pal: Pal,
-    /// A "thinking" line is on the screen without a newline.
-    pub(crate) thinking: bool,
+    /// Active thinking spinner, cleared before any other output prints.
+    pub(crate) spinner: Option<Spinner>,
+    /// Elapsed runtime of the last command.
+    pub(crate) last_elapsed: Duration,
     /// Every step so far, for the report at the end.
     pub(crate) steps: Vec<StepLog>,
 }
 
 impl CliHost<'_> {
-    /// Erases the "thinking" line before anything else is printed.
+    /// Stops and erases the live thinking spinner before printing anything else.
     pub(crate) fn clear_thinking(&mut self) {
-        if std::mem::take(&mut self.thinking) {
-            eprint!("\r\x1b[2K");
-            let _ = std::io::stderr().flush();
+        if let Some(mut s) = self.spinner.take() {
+            s.stop();
         }
     }
 }
-
-/// Lines of output shown in a step card when the command ran in the agent pane.
-const PREVIEW_LINES: usize = 6;
 
 #[async_trait]
 impl AgentHost for CliHost<'_> {
     async fn approve(&mut self, step: usize, command: &str, reason: &str) -> Approval {
         self.clear_thinking();
-        eprint!("{}", self.pal.card_head(step, command, reason));
+        eprint!(
+            "{}",
+            self.pal.step_head(step, self.limit, command, reason, false)
+        );
         if !self.ask_each {
             return Approval::Run;
         }
-        let answer = match ask("[y]es run, [n]o skip, [a]bort (default: no)? ")
-            .await
-            .as_str()
-        {
-            "y" | "yes" => Approval::Run,
-            "a" | "abort" | "q" | INTERRUPTED => Approval::Abort,
-            _ => Approval::Skip,
-        };
-        let note = match answer {
-            Approval::Run => return answer,
-            Approval::Skip => "skipped",
-            Approval::Abort => "stopped",
-        };
-        eprint!("{}", self.pal.card_note(answer == Approval::Abort, note));
-        self.steps.push(StepLog {
-            command: command.to_owned(),
-            result: note.to_owned(),
-            output: String::new(),
-        });
-        answer
+        eprint!("{}", self.pal.step_action_bar());
+        let action = hud::ask_step_action(&self.pal).await;
+        match action {
+            StepAction::Run => Approval::Run,
+            StepAction::AutoRest => {
+                self.ask_each = false;
+                eprintln!(
+                    "{}  {}",
+                    self.pal.rail(),
+                    self.pal
+                        .cyber_bold("◈ Switched to Agent auto (safety guard active)")
+                );
+                Approval::Run
+            }
+            StepAction::Skip => {
+                eprint!("{}", self.pal.step_note(false, "skipped"));
+                self.steps.push(StepLog {
+                    command: command.to_owned(),
+                    result: "skipped".to_owned(),
+                    output: String::new(),
+                });
+                Approval::Skip
+            }
+            StepAction::Abort => {
+                eprint!("{}", self.pal.step_note(true, "aborted"));
+                self.steps.push(StepLog {
+                    command: command.to_owned(),
+                    result: "stopped".to_owned(),
+                    output: String::new(),
+                });
+                Approval::Abort
+            }
+        }
     }
 
     async fn run(&mut self, command: &str) -> CommandOutput {
-        // The output follows this line: live here, or as a preview from the
-        // agent pane when the command ends.
-        eprint!("{}", self.pal.card_response());
-        let Some(link) = &mut self.link else {
-            self.busy.store(true, Ordering::SeqCst);
-            let out = agent_pane::run_logged(self.shell, command).await;
-            self.busy.store(false, Ordering::SeqCst);
-            return out;
-        };
-        if let Some(out) = link.run(command).await {
-            return out;
-        }
-        self.link = None;
-        self.pane_closed = true;
-        eprintln!("xsh: the agent pane stopped; the agent stops");
-        CommandOutput {
-            status: 1,
-            stdout: String::new(),
-            stderr: "the agent pane was closed; the result is not known".to_owned(),
-        }
+        // Output streams live right here in the same terminal.
+        eprint!("{}", self.pal.step_output_bar());
+        let _ = std::io::stderr().flush();
+        let started = Instant::now();
+        self.busy.store(true, Ordering::SeqCst);
+        let out = agent_pane::run_logged(self.shell, command).await;
+        self.busy.store(false, Ordering::SeqCst);
+        self.last_elapsed = started.elapsed();
+        out
     }
 
     fn event(&mut self, event: StepEvent<'_>) {
         self.clear_thinking();
         match event {
             StepEvent::Thinking => {
-                let dots = self.pal.dim("⋯ thinking");
-                // On a terminal the line is erased when the next output comes.
-                if std::io::stderr().is_terminal() {
-                    eprint!("\n{dots}");
-                    let _ = std::io::stderr().flush();
-                    self.thinking = true;
-                } else {
-                    eprintln!("\n{dots}");
-                }
+                self.spinner = Some(Spinner::start(&self.pal, "Thinking…"));
             }
             StepEvent::Said { text } => eprint!("\n{}", self.pal.said(text)),
             StepEvent::Blocked {
@@ -655,10 +663,13 @@ impl AgentHost for CliHost<'_> {
                 command,
                 reason,
             } => {
-                eprint!("{}", self.pal.card_head(step, command, ""));
                 eprint!(
                     "{}",
-                    self.pal.card_note(true, &format!("refused: {reason}"))
+                    self.pal.step_head(step, self.limit, command, "", true)
+                );
+                eprint!(
+                    "{}",
+                    self.pal.step_note(true, &format!("refused: {reason}"))
                 );
                 self.steps.push(StepLog {
                     command: command.to_owned(),
@@ -669,32 +680,35 @@ impl AgentHost for CliHost<'_> {
             StepEvent::Ran {
                 command, output, ..
             } => {
+                let dur = Pal::fmt_elapsed(self.last_elapsed);
                 self.steps.push(StepLog {
                     command: command.to_owned(),
                     result: if output.status == 0 {
-                        "ok (exit 0)".to_owned()
+                        format!("ok (exit 0 · {dur})")
                     } else {
-                        format!("failed (exit {})", output.status)
+                        format!("failed (exit {} · {dur})", output.status)
                     },
                     output: StepLog::last_line(&output.stdout, &output.stderr),
                 });
-                // In the app the command ran in the right pane, so show the
-                // end of its output here too. Otherwise it is already above.
                 if output.stdout.trim().is_empty() && output.stderr.trim().is_empty() {
                     eprint!("{}", self.pal.card_no_output());
-                } else if self.link.is_some() {
-                    let text = format!("{}\n{}", output.stdout, output.stderr);
-                    eprint!("{}", self.pal.card_preview(&text, PREVIEW_LINES));
+                } else {
+                    let needs_nl = if output.stdout.is_empty() {
+                        !output.stderr.ends_with('\n')
+                    } else {
+                        !output.stdout.ends_with('\n')
+                    };
+                    if needs_nl {
+                        eprintln!();
+                    }
                 }
-                eprint!("{}", self.pal.card_status(output.status));
+                eprint!("{}", self.pal.step_done(output.status, self.last_elapsed));
             }
         }
     }
 
     fn stopped(&self) -> bool {
-        self.pane_closed
-            || self.interrupted.load(Ordering::SeqCst)
-            || self.link.as_ref().is_some_and(Link::interrupted)
+        self.interrupted.load(Ordering::SeqCst)
     }
 }
 
@@ -724,6 +738,33 @@ fn ai_status(app: &App) -> Result<i32> {
     Ok(0)
 }
 
+async fn ai_explain(app: &mut App, command: &str) -> Result<i32> {
+    let rt = app.ai()?;
+    let ctx = app.ai_context(&rt.cfg).await;
+    let assistant = Assistant::new(&*rt.provider, Settings::from(&rt.cfg));
+    let pal = Pal::for_app(app);
+    let mut spin = Spinner::start(&pal, "Thinking…");
+    let res = until_interrupt(assistant.explain(command, &ctx)).await;
+    spin.stop();
+    let text = res??;
+    let report = format!("### Question\n{}\n\n### Answer\n{text}", command.trim());
+    print!("\n{}", pal.bubble(&report, "xsh"));
+    // A question is not a command: only warn about text that parses.
+    let verdict = rushy_ai::check_command(command);
+    if !verdict.is_allowed() && verdict.rule() != Some("unparseable") {
+        println!("\nwarning: {verdict}");
+    }
+    app.save_transcript(
+        "explain",
+        rt.provider.name(),
+        vec![
+            ChatMessage::user(command),
+            ChatMessage::assistant(text, Vec::new()),
+        ],
+    );
+    Ok(0)
+}
+
 /// `ai ...`. `model` is `ai --model`; the other modes read it through
 /// [`App::ai`], and `ai claude` passes it to Claude Code.
 pub async fn ai(app: &mut App, cmd: AiCmd, model: Option<String>) -> Result<i32> {
@@ -732,30 +773,18 @@ pub async fn ai(app: &mut App, cmd: AiCmd, model: Option<String>) -> Result<i32>
             crate::claude::run(app, &goal.join(" "), auto, model.as_deref()).await
         }
         AiCmd::Status => ai_status(app),
-        // `ai <text>` with no subcommand explains too.
-        AiCmd::Explain { command } | AiCmd::Ask(command) => {
-            let command = command.join(" ");
-            let rt = app.ai()?;
-            let ctx = app.ai_context(&rt.cfg).await;
-            let assistant = Assistant::new(&*rt.provider, Settings::from(&rt.cfg));
-            let text = until_interrupt(assistant.explain(&command, &ctx)).await??;
-            let report = format!("### Question\n{}\n\n### Answer\n{text}", command.trim());
-            print!("\n{}", Pal::for_app(app).bubble(&report, "xsh"));
-            // A question is not a command: only warn about text that parses.
-            let verdict = rushy_ai::check_command(&command);
-            if !verdict.is_allowed() && verdict.rule() != Some("unparseable") {
-                println!("\nwarning: {verdict}");
+        // `ai <prompt>`: ask whether to run Ask agent or Agent auto, then run it.
+        AiCmd::Ask(prompt) => {
+            let goal = prompt.join(" ");
+            let pal = Pal::for_app(app);
+            match hud::pick_agent_mode(&pal, &goal).await {
+                AgentChoice::Ask => agent_goal_mode(app, &goal, AgentMode::Ask).await,
+                AgentChoice::Auto => agent_goal_mode(app, &goal, AgentMode::Auto).await,
+                AgentChoice::Cancel => Ok(0),
+                AgentChoice::Interrupted => Ok(130),
             }
-            app.save_transcript(
-                "explain",
-                rt.provider.name(),
-                vec![
-                    ChatMessage::user(&command),
-                    ChatMessage::assistant(text, Vec::new()),
-                ],
-            );
-            Ok(0)
         }
+        AiCmd::Explain { command } => ai_explain(app, &command.join(" ")).await,
         AiCmd::Fix => {
             let Some(last) = app.shell.last_failure() else {
                 eprintln!(
@@ -783,7 +812,11 @@ pub async fn ai(app: &mut App, cmd: AiCmd, model: Option<String>) -> Result<i32>
                 cwd: last.cwd.display().to_string(),
                 git_status: git,
             };
-            let s = until_interrupt(assistant.fix(&failure, &ctx)).await??;
+            let pal = Pal::for_app(app);
+            let mut spin = Spinner::start(&pal, "Analyzing failure…");
+            let res = until_interrupt(assistant.fix(&failure, &ctx)).await;
+            spin.stop();
+            let s = res??;
             app.save_transcript(
                 "fix",
                 rt.provider.name(),
@@ -798,7 +831,6 @@ pub async fn ai(app: &mut App, cmd: AiCmd, model: Option<String>) -> Result<i32>
                     ),
                 ],
             );
-            let pal = Pal::for_app(app);
             if s.command.trim().is_empty() {
                 print!("{}", pal.answer(&s.explanation));
                 return Ok(0);
@@ -830,11 +862,29 @@ async fn run_choice(app: &mut App, choice: Choice) -> Result<i32> {
 /// Runs agent mode for `goal`. With `auto`, or the `autopilot` setting, no step
 /// asks a question. The safety checks still apply to each command.
 pub async fn agent_goal(app: &mut App, goal: &str, auto: bool) -> Result<i32> {
+    let mode = if auto {
+        AgentMode::Auto
+    } else {
+        AgentMode::ConfigDefault
+    };
+    agent_goal_mode(app, goal, mode).await
+}
+
+/// Runs agent mode for `goal` with an explicit approval mode, entirely inside
+/// the current terminal.
+pub async fn agent_goal_mode(app: &mut App, goal: &str, mode: AgentMode) -> Result<i32> {
+    let started = Instant::now();
     let rt = app.ai()?;
     let ctx = app.ai_context(&rt.cfg).await;
     let assistant = Assistant::new(&*rt.provider, Settings::from(&rt.cfg));
-    let auto = auto || rt.cfg.default.autopilot;
-    let ask_each = !auto && rt.cfg.default.approve_each_step;
+    let (auto, ask_each) = match mode {
+        AgentMode::Ask => (false, true),
+        AgentMode::Auto => (true, false),
+        AgentMode::ConfigDefault => {
+            let a = rt.cfg.default.autopilot;
+            (a, !a && rt.cfg.default.approve_each_step)
+        }
+    };
     let limit = if auto {
         agent::AUTOPILOT_MAX_STEPS
     } else {
@@ -842,27 +892,35 @@ pub async fn agent_goal(app: &mut App, goal: &str, auto: bool) -> Result<i32> {
     };
     let tty = std::io::stdin().is_terminal();
     let pal = Pal::for_app(app);
-    eprint!("{}", pal.question(goal));
-    if auto {
+    let cwd = display_path(app.shell.state().cwd(), app.shell.state().home().as_deref());
+    let provider = rt.provider.name();
+    let model = rt.cfg.model(&rt.cfg.default.provider);
+    let guard = if rt.cfg.default.safety_review {
+        "rules + AI"
+    } else {
+        "rules"
+    };
+    let env_line = format!("{cwd} · {provider}/{model} · guard: {guard}");
+    eprint!("{}", pal.agent_banner(goal, auto, limit, &env_line));
+    if !tty && ask_each {
         eprintln!(
-            "autopilot: commands run without a question, at most {limit} steps; the safety checks stay on; Ctrl-C stops"
+            "{}  {}",
+            pal.rail(),
+            pal.dim("agent steps need approval; every step without a reply is skipped")
         );
-    } else if !tty && ask_each {
-        eprintln!("xsh: agent steps need approval; every step without a reply is skipped");
     }
-    let link = Link::open(app.shell.state().cwd()).await;
     let fg = app.shell.state().foreground();
     let busy = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::new(AtomicBool::new(false));
     let mut host = CliHost {
         shell: &mut app.shell,
         ask_each,
-        link,
-        pane_closed: false,
+        limit: Some(limit),
         busy: Arc::clone(&busy),
         interrupted: Arc::clone(&interrupted),
         pal: pal.clone(),
-        thinking: false,
+        spinner: None,
+        last_elapsed: Duration::ZERO,
         steps: Vec::new(),
     };
     let finished = {
@@ -872,7 +930,7 @@ pub async fn agent_goal(app: &mut App, goal: &str, auto: bool) -> Result<i32> {
             tokio::select! {
                 res = &mut work => break Some(res),
                 Ok(()) = tokio::signal::ctrl_c() => {
-                    // A command in this pane must end first: the shell still
+                    // A command in this terminal must end first: the shell still
                     // waits for it. The agent then stops before the next step.
                     if !busy.load(Ordering::SeqCst) {
                         break None;
@@ -888,19 +946,27 @@ pub async fn agent_goal(app: &mut App, goal: &str, auto: bool) -> Result<i32> {
     host.clear_thinking();
     let steps = std::mem::take(&mut host.steps);
     drop(host);
+    let elapsed = started.elapsed();
     let Some(out) = finished else {
         let answer = format!("*Stopped with Ctrl-C after {} step(s).*", steps.len());
-        print!("\n{}", pal.agent_report(goal, &answer, &steps));
+        print!(
+            "\n{}",
+            pal.agent_report(goal, &answer, &steps, Some(elapsed), false)
+        );
         return Ok(130);
     };
     let out = out?;
     app.save_transcript("agent", rt.provider.name(), out.messages.clone());
+    let completed = out.stop == Stop::Done;
     let answer = match out.stop {
         Stop::Done if out.summary.trim().is_empty() => "*The agent gave no summary.*".to_owned(),
         Stop::Done => out.summary,
         Stop::StepLimit => format!("*Stopped after {limit} steps (the limit).*"),
         Stop::Aborted => format!("*Stopped by you after {} step(s).*", out.steps),
     };
-    print!("\n{}", pal.agent_report(goal, &answer, &steps));
+    print!(
+        "\n{}",
+        pal.agent_report(goal, &answer, &steps, Some(elapsed), completed)
+    );
     Ok(0)
 }

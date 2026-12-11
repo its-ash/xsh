@@ -556,22 +556,51 @@ fn mock_ollama() -> Option<String> {
                 continue;
             }
             let body = String::from_utf8_lossy(&body).into_owned();
-            let content = if body.contains("security reviewer") {
-                r#"{"safe": true, "reason": "read only"}"#.to_owned()
-            } else if body.contains("turn a request into ONE command") {
-                if body.contains("wipe the disk") {
-                    r#"{"command": "rm -rf /", "explanation": "erases everything"}"#.to_owned()
+            let reply = if body.contains("xsh's terminal agent") {
+                if body.contains("exit status:") || body.contains("the user declined") {
+                    serde_json::json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "Agent finished inline."
+                        }
+                    })
+                    .to_string()
                 } else {
-                    r#"{"command": "echo suggested-ok", "explanation": "prints a marker"}"#
-                        .to_owned()
+                    serde_json::json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "Checking the inline marker.",
+                            "tool_calls": [{
+                                "function": {
+                                    "name": "run_command",
+                                    "arguments": {
+                                        "command": "echo agent-ran-inline",
+                                        "reason": "verify single-terminal execution"
+                                    }
+                                }
+                            }]
+                        }
+                    })
+                    .to_string()
                 }
-            } else if body.contains("a shell command to explain, or asks a question") {
-                "MOCK EXPLANATION of the command.".to_owned()
             } else {
-                String::new()
+                let content = if body.contains("security reviewer") {
+                    r#"{"safe": true, "reason": "read only"}"#.to_owned()
+                } else if body.contains("turn a request into ONE command") {
+                    if body.contains("wipe the disk") {
+                        r#"{"command": "rm -rf /", "explanation": "erases everything"}"#.to_owned()
+                    } else {
+                        r#"{"command": "echo suggested-ok", "explanation": "prints a marker"}"#
+                            .to_owned()
+                    }
+                } else if body.contains("a shell command to explain, or asks a question") {
+                    "MOCK EXPLANATION of the command.".to_owned()
+                } else {
+                    String::new()
+                };
+                serde_json::json!({"message": {"role": "assistant", "content": content}})
+                    .to_string()
             };
-            let reply = serde_json::json!({"message": {"role": "assistant", "content": content}})
-                .to_string();
             let _ = write!(
                 &stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -608,20 +637,6 @@ fn ai_commands_with_a_local_provider() -> TestResult {
         out(&ex),
         err(&ex)
     );
-    // `ai <text>` with no subcommand explains too, as question and answer.
-    let ask = out(&e.run(&["ai", "what", "does", "tar", "-xzf", "do?"])?);
-    assert!(
-        ask.contains("Question") && ask.contains("what does tar -xzf do?"),
-        "{ask}"
-    );
-    assert!(
-        ask.contains("Answer") && ask.contains("MOCK EXPLANATION"),
-        "{ask}"
-    );
-    assert!(
-        !ask.contains("warning"),
-        "a question is not checked as a command: {ask}"
-    );
     let danger = e.run(&["ai", "explain", "rm", "-rf", "/"])?;
     assert!(
         out(&danger).contains("blocked (rm-recursive-root)"),
@@ -629,13 +644,77 @@ fn ai_commands_with_a_local_provider() -> TestResult {
         out(&danger)
     );
 
+    // `ai <prompt>` asks Ask agent vs Agent auto; choosing 2 runs Agent auto inline.
+    let mut child = e
+        .command()
+        .args(["ai", "check", "the", "marker"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().ok_or("stdin")?.write_all(b"2\n")?;
+    let auto_run = child.wait_with_output()?;
+    assert!(auto_run.status.success(), "{}", err(&auto_run));
+    assert!(
+        err(&auto_run).contains("[1] Ask agent") && err(&auto_run).contains("[2] Agent auto"),
+        "{}",
+        err(&auto_run)
+    );
+    assert!(
+        err(&auto_run).contains("AUTO") && err(&auto_run).contains("LIVE OUTPUT"),
+        "{}",
+        err(&auto_run)
+    );
+    assert!(
+        out(&auto_run).contains("agent-ran-inline")
+            && out(&auto_run).contains("Agent finished inline."),
+        "{}",
+        out(&auto_run)
+    );
+
+    // `ai <prompt>` choosing 1 runs Ask agent and approves with `y`.
+    let mut child = e
+        .command()
+        .args(["ai", "check", "with", "approval"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().ok_or("stdin")?.write_all(b"1\ny\n")?;
+    let ask_run = child.wait_with_output()?;
+    assert!(ask_run.status.success(), "{}", err(&ask_run));
+    assert!(
+        err(&ask_run).contains("ASK") && err(&ask_run).contains("APPROVAL"),
+        "{}",
+        err(&ask_run)
+    );
+    assert!(
+        out(&ask_run).contains("agent-ran-inline")
+            && out(&ask_run).contains("Agent finished inline."),
+        "{}",
+        out(&ask_run)
+    );
+
+    // `ai <prompt>` cancelled with `q` exits cleanly without running the agent.
+    let mut child = e
+        .command()
+        .args(["ai", "cancel", "me"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().ok_or("stdin")?.write_all(b"q\n")?;
+    let cancelled = child.wait_with_output()?;
+    assert!(cancelled.status.success(), "{}", err(&cancelled));
+    assert!(out(&cancelled).is_empty(), "{}", out(&cancelled));
+
     // Transcripts exist and are encrypted.
     let files: Vec<PathBuf> = std::fs::read_dir(e.path("data/ai"))?
         .flatten()
         .map(|d| d.path())
         .filter(|p| p.extension().is_some_and(|x| x == "bin"))
         .collect();
-    assert_eq!(files.len(), 3, "one transcript per explain");
+    assert_eq!(files.len(), 4, "two explains and two agent runs");
     for f in files {
         assert!(!String::from_utf8_lossy(&std::fs::read(f)?).contains("MOCK EXPLANATION"));
     }

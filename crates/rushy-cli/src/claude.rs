@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
 use rand::RngCore as _;
@@ -30,8 +30,7 @@ use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::agent_pane::Link;
-use crate::app::App;
+use crate::app::{App, display_path};
 use crate::cmds::CliHost;
 use crate::mcp;
 use crate::pretty::{Pal, StepLog};
@@ -347,7 +346,7 @@ impl Run<'_, '_> {
                     Ok(_) => (false, "done".to_owned()),
                     Err(e) => (true, format!("failed: {e}")),
                 };
-                eprint!("{}", self.host.pal.card_note(failed, &note));
+                eprint!("{}", self.host.pal.step_note(failed, &note));
                 res
             }
             Approval::Skip => {
@@ -377,7 +376,11 @@ impl Run<'_, '_> {
                     }
                     Ok(_) => {
                         self.host.clear_thinking();
-                        eprintln!("{}", self.host.pal.dim(&format!("  · read_file {what}")));
+                        eprintln!(
+                            "{}  {}",
+                            self.host.pal.rail(),
+                            self.host.pal.dim(&format!("· read_file {what}"))
+                        );
                         mcp::read_file(&self.root, args)
                     }
                     Err(e) => Err(e),
@@ -395,7 +398,11 @@ impl Run<'_, '_> {
                     }
                     Ok(_) => {
                         self.host.clear_thinking();
-                        eprintln!("{}", self.host.pal.dim(&format!("  · search_text {what}")));
+                        eprintln!(
+                            "{}  {}",
+                            self.host.pal.rail(),
+                            self.host.pal.dim(&format!("· search_text {what}"))
+                        );
                         mcp::search_text(&self.root, args)
                     }
                     Err(e) => Err(e),
@@ -407,7 +414,11 @@ impl Run<'_, '_> {
                     .or_else(|| args["pattern"].as_str())
                     .unwrap_or(".");
                 self.host.clear_thinking();
-                eprintln!("{}", self.host.pal.dim(&format!("  · {short} {what}")));
+                eprintln!(
+                    "{}  {}",
+                    self.host.pal.rail(),
+                    self.host.pal.dim(&format!("· {short} {what}"))
+                );
                 if short == "list_dir" {
                     mcp::list_dir(&self.root, args)
                 } else {
@@ -491,7 +502,7 @@ impl Run<'_, '_> {
                     Ok(_) => (0, "done".to_owned()),
                     Err(e) => (1, format!("failed: {e}")),
                 };
-                eprint!("{}", pal.card_note(status != 0, &result));
+                eprint!("{}", pal.step_note(status != 0, &result));
                 self.host.steps.push(StepLog {
                     command: what,
                     result,
@@ -711,34 +722,27 @@ pub async fn run(app: &mut App, goal: &str, auto: bool, model: Option<&str>) -> 
         event_reader,
     } = start(&claude, &root, path.as_deref(), goal, model).await?;
 
+    let started = Instant::now();
     let pal = Pal::for_app(app);
-    eprint!("{}", pal.question(goal));
-    eprintln!(
+    let cwd_display = display_path(&root, app.shell.state().home().as_deref());
+    let model_tag = model.map_or_else(|| "claude".to_owned(), |m| format!("claude/{m}"));
+    let env_line = format!("{cwd_display} · {model_tag} · xsh tools · guard ON");
+    eprint!(
         "{}",
-        pal.dim(&format!(
-            "Claude Code{} · only xsh tools · {} · file changes only inside {}",
-            model.map_or_else(String::new, |m| format!(" ({m})")),
-            if ask_each {
-                "you approve each step"
-            } else {
-                "autopilot: no questions, the safety checks stay on"
-            },
-            root.display()
-        ))
+        pal.agent_banner(goal, !ask_each, AUTOPILOT_MAX_STEPS, &env_line)
     );
-    let pane = Link::open(&root).await;
     let busy = Arc::new(AtomicBool::new(false));
     let interrupted = Arc::new(AtomicBool::new(false));
     let fg = app.shell.state().foreground();
     let host = CliHost {
         shell: &mut app.shell,
         ask_each,
-        link: pane,
-        pane_closed: false,
+        limit: auto.then_some(AUTOPILOT_MAX_STEPS),
         busy: Arc::clone(&busy),
         interrupted: Arc::clone(&interrupted),
         pal: pal.clone(),
-        thinking: false,
+        spinner: None,
+        last_elapsed: Duration::ZERO,
         steps: Vec::new(),
     };
     let mut run = Run {
@@ -763,7 +767,11 @@ pub async fn run(app: &mut App, goal: &str, auto: bool, model: Option<&str>) -> 
     let steps = std::mem::take(&mut run.host.steps);
     drop(run);
     let answer = final_answer(answer, stopped, limit_reached, steps.len(), status);
-    print!("\n{}", pal.agent_report(goal, &answer, &steps));
+    let completed = !stopped && !limit_reached && status == Some(0);
+    print!(
+        "\n{}",
+        pal.agent_report(goal, &answer, &steps, Some(started.elapsed()), completed)
+    );
     Ok(if stopped {
         130
     } else if limit_reached {
