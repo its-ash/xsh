@@ -25,14 +25,14 @@ mod manifest;
 mod registry;
 mod store;
 
-pub use activate::{Effects, detect, is_active, on_path};
+pub use activate::{ActiveState, Effects, detect, is_active, on_path};
 pub use error::{Error, Result};
 pub use init::{InitFile, parse_init};
 pub use manifest::{
     Completion, Hook, HookEvent, Manifest, Package, RUSHY_VERSION, Rules, Segment, valid_name,
 };
 pub use registry::{
-    Download, EXTRA_FILES, Index, IndexSource, RegistryClient, RegistryEntry, RegistryFile,
-    sha256_hex,
+    DEFAULT_CACHE_TTL, Download, EXTRA_FILES, INDEX_VERSION, Index, IndexSource, RegistryClient,
+    RegistryEntry, RegistryFile, sha256_hex,
 };
 pub use store::{BundleStore, Installed};

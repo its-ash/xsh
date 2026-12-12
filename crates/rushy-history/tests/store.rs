@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use rushy_history::crypto::{Key, KeySource};
-use rushy_history::{HistoryStore, NewEntry};
+use rushy_history::{HistoryFilter, HistoryStore, NewEntry, now_ms};
 use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -235,5 +235,166 @@ fn wal_user_version_permissions_and_argon2_meta() -> TestResult {
 
     let store = HistoryStore::open(&path, &pass)?;
     assert_eq!(store.all()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn record_with_options_respects_ignore_dups_false() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("h.db");
+    let key = KeySource::Key(Key::generate());
+    let mut store = HistoryStore::open(&path, &key)?;
+    assert!(store.record_with_options(&entry("ls"), false)?.is_some());
+    assert!(store.record_with_options(&entry("ls"), false)?.is_some());
+    assert!(store.record_with_options(&entry("ls"), true)?.is_none());
+    let recent = store.recent_entries(10)?;
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0].command, "ls");
+    assert_eq!(recent[1].command, "ls");
+    assert_eq!(recent[1].cwd, "/srv/project-zeta");
+    assert_eq!(recent[1].exit_code, Some(0));
+    assert_eq!(recent[1].duration_ms, Some(12));
+    Ok(())
+}
+
+#[test]
+fn cache_updates_incrementally_and_invalidates_on_external_writes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("h.db");
+    let key = KeySource::Key(Key::from_bytes([9; 32]));
+    let mut a = HistoryStore::open(&path, &key)?;
+    let mut b = HistoryStore::open(&path, &key)?;
+
+    a.record(&entry("one"))?;
+    // Populate a's cache.
+    assert_eq!(a.recent(10)?.len(), 1);
+    // Incremental update on a.
+    a.record(&entry("two"))?;
+    assert_eq!(
+        a.recent(10)?
+            .iter()
+            .map(|e| e.command.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    // External write from b must invalidate a's cache on next read.
+    b.record(&entry("three"))?;
+    assert_eq!(
+        a.recent(10)?
+            .iter()
+            .map(|e| e.command.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two", "three"]
+    );
+    Ok(())
+}
+
+#[test]
+fn search_filtered_top_dirs_delete_and_prune() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("h.db");
+    let key = KeySource::Key(Key::generate());
+    let mut store = HistoryStore::open(&path, &key)?;
+    let now = now_ms();
+    let old = now - 30 * 24 * 3_600 * 1_000;
+
+    let mut rec =
+        |cmd: &str, cwd: &str, code: Option<i32>, ts: i64| -> Result<i64, Box<dyn Error>> {
+            let id = store
+                .record_with_options(
+                    &NewEntry {
+                        command: cmd.into(),
+                        cwd: cwd.into(),
+                        exit_code: code,
+                        duration_ms: Some(5),
+                        host: "mac".into(),
+                        session_id: "s1".into(),
+                        ts: Some(ts),
+                    },
+                    false,
+                )?
+                .ok_or("expected insert")?;
+            Ok(id)
+        };
+
+    let id_fail = rec("git status", "/work/alpha", Some(1), now - 5_000)?;
+    rec("git status", "/work/alpha", Some(0), now - 4_000)?;
+    rec("git status", "/work/alpha", Some(0), now - 3_000)?;
+    rec("git stash", "/work/beta", Some(0), old)?;
+    rec("cargo test", "/work/beta", Some(0), now - 2_000)?;
+
+    // only_success + cwd filter + deduplicate + highlight positions.
+    let hits = store.search_filtered(
+        "git",
+        &HistoryFilter {
+            cwd: Some("/work/alpha".into()),
+            only_success: true,
+            deduplicate: true,
+        },
+        10,
+    )?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].entry.command, "git status");
+    assert_eq!(hits[0].entry.exit_code, Some(0));
+    assert_eq!(hits[0].frequency, 2);
+    assert_eq!(hits[0].positions, vec![0, 1, 2]);
+
+    // Without deduplicate and without only_success, all 3 alpha entries appear.
+    let all_alpha = store.search_filtered(
+        "git",
+        &HistoryFilter {
+            cwd: Some("/work/alpha".into()),
+            only_success: false,
+            deduplicate: false,
+        },
+        10,
+    )?;
+    assert_eq!(all_alpha.len(), 3);
+
+    // Frecency: recent + frequent "git status" beats old "git stash".
+    let global_git = store.search_filtered(
+        "git",
+        &HistoryFilter {
+            cwd: None,
+            only_success: true,
+            deduplicate: true,
+        },
+        10,
+    )?;
+    assert_eq!(global_git.len(), 2);
+    assert_eq!(global_git[0].entry.command, "git status");
+
+    // Directory boost prefers /work/beta without hiding /work/alpha.
+    let boosted = store.search_ranked(
+        "git",
+        Some("/work/beta"),
+        &HistoryFilter {
+            cwd: None,
+            only_success: true,
+            deduplicate: true,
+        },
+        10,
+    )?;
+    assert_eq!(boosted.len(), 2);
+
+    // top_dirs ranks /work/alpha above /work/beta (3 recent entries vs 1 recent + 1 old).
+    let dirs = store.top_dirs("", 10)?;
+    assert_eq!(dirs[0].0, "/work/alpha");
+    assert!(dirs[0].1 > dirs[1].1);
+
+    let beta = store.top_dirs("beta", 10)?;
+    assert_eq!(beta.len(), 1);
+    assert_eq!(beta[0].0, "/work/beta");
+
+    // delete_entry removes a single row and keeps cache consistent.
+    assert!(store.delete_entry(id_fail)?);
+    assert!(!store.delete_entry(id_fail)?);
+    assert_eq!(store.all()?.len(), 4);
+
+    // prune_older_than keeps only the newest N entries.
+    let pruned = store.prune_older_than(2)?;
+    assert_eq!(pruned, 2);
+    let remaining: Vec<String> = store.all()?.into_iter().map(|e| e.command).collect();
+    assert_eq!(remaining, ["git stash", "cargo test"]);
     Ok(())
 }

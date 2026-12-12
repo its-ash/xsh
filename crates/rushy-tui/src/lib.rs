@@ -24,11 +24,11 @@ mod theme;
 mod watch;
 
 pub use error::{Error, Result};
-pub use palette::Palette;
+pub use palette::{Palette, PaletteOutcome, run_palette, run_palette_action};
 pub use prompt::{
-    Piece, PromptInput, RenderOpts, Values, plain, render_prompt, segment_values, to_ansi, to_line,
-    truncate,
+    Piece, PromptInput, RenderOpts, Values, plain, render_prompt, segment_values,
+    segment_values_with_path, to_ansi, to_line, truncate,
 };
 pub use status::{AiState, StatusInfo, clock_now, render_status};
 pub use theme::{BUILTIN, Theme, parse_color};
-pub use watch::{ConfigWatcher, is_config_path};
+pub use watch::{ConfigWatcher, is_config_path, is_project_config_path};

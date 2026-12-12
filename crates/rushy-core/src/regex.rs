@@ -1,7 +1,8 @@
 //! A small backtracking regular expression engine for `[[ s =~ re ]]`.
 //!
 //! Supports literals, `.`, `[...]` (ranges, negation, `[:class:]`), `^`,
-//! `$`, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, groups, `|`, and the escapes
+//! `$`, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, capturing and non-capturing
+//! groups, `|`, case-insensitive matching, and the escapes
 //! `\d \w \s \D \W \S` and `\` before any other character.
 
 const MAX_STEPS: usize = 1_000_000;
@@ -18,7 +19,10 @@ enum Node {
     },
     Start,
     End,
-    Group(Vec<Vec<Node>>),
+    Group {
+        index: Option<usize>,
+        alts: Vec<Vec<Node>>,
+    },
     Repeat {
         node: Box<Node>,
         min: usize,
@@ -40,6 +44,7 @@ struct Parser {
     s: Vec<char>,
     pos: usize,
     depth: usize,
+    next_group: usize,
 }
 
 impl Parser {
@@ -76,12 +81,22 @@ impl Parser {
                 '^' => Node::Start,
                 '$' => Node::End,
                 '(' => {
-                    let g = self.alt()?;
+                    let index = if self.s.get(self.pos) == Some(&'?')
+                        && self.s.get(self.pos + 1) == Some(&':')
+                    {
+                        self.pos += 2;
+                        None
+                    } else {
+                        let idx = self.next_group;
+                        self.next_group += 1;
+                        Some(idx)
+                    };
+                    let alts = self.alt()?;
                     if self.peek() != Some(')') {
                         return Err("regex: missing `)`".into());
                     }
                     self.pos += 1;
-                    Node::Group(g)
+                    Node::Group { index, alts }
                 }
                 '[' => self.class()?,
                 '\\' => {
@@ -217,10 +232,19 @@ fn escape_item(e: char) -> Option<Item> {
     })
 }
 
-fn item_matches(item: &Item, c: char) -> bool {
+fn char_eq(a: char, b: char, nocase: bool) -> bool {
+    a == b || (nocase && a.to_lowercase().eq(b.to_lowercase()))
+}
+
+fn item_matches(item: &Item, c: char, nocase: bool) -> bool {
     match item {
-        Item::Ch(x) => *x == c,
-        Item::Range(a, b) => (*a..=*b).contains(&c),
+        Item::Ch(x) => char_eq(*x, c, nocase),
+        Item::Range(a, b) => {
+            (*a..=*b).contains(&c)
+                || (nocase
+                    && ((*a..=*b).contains(&c.to_ascii_lowercase())
+                        || (*a..=*b).contains(&c.to_ascii_uppercase())))
+        }
         Item::Digit(on) => c.is_ascii_digit() == *on,
         Item::Word(on) => (c.is_alphanumeric() || c == '_') == *on,
         Item::Space(on) => c.is_whitespace() == *on,
@@ -228,8 +252,8 @@ fn item_matches(item: &Item, c: char) -> bool {
             "alpha" => c.is_alphabetic(),
             "digit" => c.is_ascii_digit(),
             "alnum" => c.is_alphanumeric(),
-            "upper" => c.is_uppercase(),
-            "lower" => c.is_lowercase(),
+            "upper" => c.is_uppercase() || (nocase && c.is_lowercase()),
+            "lower" => c.is_lowercase() || (nocase && c.is_uppercase()),
             "space" => c.is_whitespace(),
             "blank" => c == ' ' || c == '\t',
             "punct" => c.is_ascii_punctuation(),
@@ -243,6 +267,8 @@ struct Matcher<'a> {
     text: &'a [char],
     steps: usize,
     depth: usize,
+    nocase: bool,
+    caps: Vec<Option<(usize, usize)>>,
 }
 
 impl Matcher<'_> {
@@ -263,12 +289,29 @@ impl Matcher<'_> {
             Some((first, rest)) => match first {
                 Node::Start => i == 0 && self.seq(rest, i, k),
                 Node::End => i == self.text.len() && self.seq(rest, i, k),
-                Node::Group(alts) => alts
-                    .iter()
-                    .any(|alt| self.seq(alt, i, &mut |m: &mut Self, j| m.seq(rest, j, k))),
+                Node::Group { index, alts } => {
+                    let mut hit = false;
+                    for alt in alts {
+                        let saved = self.caps.clone();
+                        let ok = self.seq(alt, i, &mut |m: &mut Self, j| {
+                            if let Some(idx) = *index
+                                && let Some(slot) = m.caps.get_mut(idx)
+                            {
+                                *slot = Some((i, j));
+                            }
+                            m.seq(rest, j, k)
+                        });
+                        if ok {
+                            hit = true;
+                            break;
+                        }
+                        self.caps = saved;
+                    }
+                    hit
+                }
                 Node::Repeat { node, min, max } => self.repeat(node, *min, *max, 0, i, rest, k),
                 single => match self.text.get(i) {
-                    Some(&c) if single_matches(single, c) => self.seq(rest, i + 1, k),
+                    Some(&c) if single_matches(single, c, self.nocase) => self.seq(rest, i + 1, k),
                     _ => false,
                 },
             },
@@ -294,6 +337,7 @@ impl Matcher<'_> {
         self.depth += 1;
         let matched = 'try_match: {
             if max.is_none_or(|m| count < m) {
+                let saved = self.caps.clone();
                 let more = self.seq(std::slice::from_ref(node), i, &mut |m: &mut Self, j| {
                     if j == i {
                         m.seq(rest, i, k)
@@ -304,6 +348,7 @@ impl Matcher<'_> {
                 if more {
                     break 'try_match true;
                 }
+                self.caps = saved;
             }
             count >= min && self.seq(rest, i, k)
         };
@@ -312,34 +357,63 @@ impl Matcher<'_> {
     }
 }
 
-fn single_matches(node: &Node, c: char) -> bool {
+fn single_matches(node: &Node, c: char, nocase: bool) -> bool {
     match node {
-        Node::Char(x) => *x == c,
+        Node::Char(x) => char_eq(*x, c, nocase),
         Node::Any => c != '\n',
-        Node::Class { neg, items } => items.iter().any(|it| item_matches(it, c)) != *neg,
+        Node::Class { neg, items } => items.iter().any(|it| item_matches(it, c, nocase)) != *neg,
         _ => false,
     }
 }
 
-/// Whether `re` matches anywhere in `text`.
-pub(crate) fn is_match(re: &str, text: &str) -> Result<bool, String> {
+/// Matches `re` anywhere in `text`, returning `BASH_REMATCH`-style capture
+/// strings (group 0 = entire match, groups 1..N = parenthesized submatches).
+pub(crate) fn captures(re: &str, text: &str, nocase: bool) -> Result<Option<Vec<String>>, String> {
     let mut p = Parser {
         s: re.chars().collect(),
         pos: 0,
         depth: 0,
+        next_group: 1,
     };
     let alts = p.alt()?;
     if p.pos < p.s.len() {
         return Err("regex: unmatched `)`".into());
     }
-    let prog = vec![Node::Group(alts)];
+    let groups = p.next_group;
+    let prog = vec![Node::Group {
+        index: Some(0),
+        alts,
+    }];
     let chars: Vec<char> = text.chars().collect();
     let mut m = Matcher {
         text: &chars,
         steps: 0,
         depth: 0,
+        nocase,
+        caps: vec![None; groups],
     };
-    Ok((0..=chars.len()).any(|start| m.seq(&prog, start, &mut |_, _| true)))
+    for start in 0..=chars.len() {
+        m.caps.fill(None);
+        if m.seq(&prog, start, &mut |_, _| true) {
+            let out = m
+                .caps
+                .into_iter()
+                .map(|span| {
+                    span.and_then(|(s, e)| chars.get(s..e))
+                        .map(|sl| sl.iter().collect())
+                        .unwrap_or_default()
+                })
+                .collect();
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `re` matches anywhere in `text`.
+#[cfg(test)]
+pub(crate) fn is_match(re: &str, text: &str) -> Result<bool, String> {
+    Ok(captures(re, text, false)?.is_some())
 }
 
 #[cfg(test)]
@@ -378,6 +452,21 @@ mod tests {
         assert!(!is_match("^(a?){2}$", "aaa")?);
         let deep = format!("{}a{}", "(".repeat(100), ")".repeat(100));
         assert!(is_match(&deep, "a").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn captures_groups_and_supports_nocase() -> Result<(), String> {
+        assert_eq!(
+            captures("^([a-z]+)-([0-9]+)$", "foo-42", false)?,
+            Some(vec!["foo-42".into(), "foo".into(), "42".into()])
+        );
+        assert_eq!(
+            captures("^(?:foo|bar)-(\\w+)$", "BAR-Baz", true)?,
+            Some(vec!["BAR-Baz".into(), "Baz".into()])
+        );
+        assert_eq!(captures("foo", "FOO", false)?, None);
+        assert_eq!(captures("foo", "FOO", true)?, Some(vec!["FOO".into()]));
         Ok(())
     }
 }

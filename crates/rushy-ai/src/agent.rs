@@ -1,12 +1,15 @@
 //! Agent mode: plan, run approved commands, observe, repeat, up to a step limit.
 
 use async_trait::async_trait;
+use tokio::sync::mpsc;
 
 use crate::assistant::{Assistant, run_command_tool};
 use crate::context::{Context, redact_secrets};
-use crate::provider::{ChatMessage, Role, tail};
+use crate::provider::{
+    AiProvider, AiRequest, AiResponse, ChatMessage, Role, StreamEvent, TokenUsage, tail,
+};
 use crate::safety::Verdict;
-use crate::{Result, prompts};
+use crate::{Error, Result, prompts};
 
 /// Cap on tool calls per goal when the user approves each step.
 pub const MAX_STEPS: usize = 10;
@@ -41,6 +44,17 @@ pub struct CommandOutput {
 pub enum StepEvent<'a> {
     /// The agent waits for the model.
     Thinking,
+    /// Incremental text chunk streamed from the model.
+    TextDelta(String),
+    /// The provider is retrying after a transient failure.
+    Retry {
+        /// 1-based retry attempt number.
+        attempt: u32,
+        /// Delay before the retry in milliseconds.
+        wait_ms: u64,
+    },
+    /// Running the second-opinion LLM safety review for a command.
+    CheckingSafety(String),
     /// The model wrote text together with a command.
     Said {
         /// What the model wrote.
@@ -103,6 +117,25 @@ pub struct Outcome {
     pub messages: Vec<ChatMessage>,
     /// Tool calls made.
     pub steps: usize,
+    /// Total token usage accumulated across all provider calls.
+    pub usage: TokenUsage,
+}
+
+/// Failure during an agent run, preserving executed steps, partial messages,
+/// and accumulated token usage so callers can recover and save partial
+/// transcripts.
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub struct AgentError {
+    /// Underlying provider or I/O error.
+    #[source]
+    pub source: Error,
+    /// Messages recorded before the failure.
+    pub messages: Vec<ChatMessage>,
+    /// Number of tool steps attempted before the failure.
+    pub steps: usize,
+    /// Token usage accumulated before the failure.
+    pub usage: TokenUsage,
 }
 
 const TRUNCATED_OUTPUT: &str = "[older tool output truncated to fit context window]";
@@ -158,6 +191,44 @@ fn prune_messages(messages: &mut [ChatMessage], max_context_tokens: u32) {
     }
 }
 
+fn emit_stream_event(host: &mut dyn AgentHost, ev: StreamEvent) {
+    match ev {
+        StreamEvent::TextDelta(chunk) => host.event(StepEvent::TextDelta(chunk)),
+        StreamEvent::Retry { attempt, wait_ms } => {
+            host.event(StepEvent::Retry { attempt, wait_ms });
+        }
+    }
+}
+
+async fn complete_streaming_turn(
+    provider: &dyn AiProvider,
+    req: AiRequest,
+    host: &mut dyn AgentHost,
+) -> Result<AiResponse> {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let fut = provider.complete_events(req, Some(tx));
+    tokio::pin!(fut);
+    let res = loop {
+        tokio::select! {
+            biased;
+            maybe_ev = rx.recv() => {
+                if let Some(ev) = maybe_ev {
+                    emit_stream_event(host, ev);
+                } else {
+                    break fut.await;
+                }
+            }
+            res = &mut fut => {
+                break res;
+            }
+        }
+    };
+    while let Ok(ev) = rx.try_recv() {
+        emit_stream_event(host, ev);
+    }
+    res
+}
+
 /// Runs the agent loop for `goal`, up to [`MAX_STEPS`] tool calls.
 ///
 /// # Errors
@@ -187,13 +258,108 @@ pub async fn run_limited(
     host: &mut dyn AgentHost,
     max_steps: usize,
 ) -> Result<Outcome> {
-    let mut req = assistant.request(prompts::AGENT, ctx, vec![ChatMessage::user(goal)]);
+    run_limited_with_partial(assistant, goal, ctx, host, max_steps)
+        .await
+        .map_err(|e| e.source)
+}
+
+enum CallOutcome {
+    Reply(String),
+    Abort,
+}
+
+async fn execute_tool_call(
+    assistant: &Assistant<'_>,
+    ctx: &Context,
+    host: &mut dyn AgentHost,
+    step: usize,
+    call: &crate::provider::ToolCall,
+    usage: &mut TokenUsage,
+) -> CallOutcome {
+    let command = call.arguments["command"].as_str().unwrap_or_default();
+    let reason = call.arguments["reason"].as_str().unwrap_or_default();
+    if call.name != "run_command" || command.trim().is_empty() {
+        return CallOutcome::Reply(format!(
+            "error: unknown tool `{}` or empty command",
+            call.name
+        ));
+    }
+    let rules = assistant.check_rules(command);
+    let verdict = if !rules.is_allowed() || !assistant.needs_llm_review(command) {
+        rules
+    } else {
+        host.event(StepEvent::CheckingSafety(command.to_owned()));
+        let (v, review_usage) = assistant.review_with_llm_usage(command, ctx).await;
+        if let Some(u) = review_usage {
+            *usage += u;
+        }
+        v
+    };
+    match verdict {
+        v @ Verdict::Block { .. } => {
+            let text = v.to_string();
+            host.event(StepEvent::Blocked {
+                step,
+                command,
+                reason: text.clone(),
+            });
+            CallOutcome::Reply(format!("not run: {text}"))
+        }
+        Verdict::Allow => match host.approve(step, command, reason).await {
+            Approval::Run => {
+                let out = host.run(command).await;
+                host.event(StepEvent::Ran {
+                    step,
+                    command,
+                    output: &out,
+                });
+                CallOutcome::Reply(render(&out))
+            }
+            Approval::Skip => CallOutcome::Reply("not run: the user declined this command".into()),
+            Approval::Abort => CallOutcome::Abort,
+        },
+    }
+}
+
+/// Runs the agent loop for `goal`, up to `max_steps` tool calls, returning
+/// an [`AgentError`] carrying partial messages, executed step count, and token
+/// usage if a provider call fails mid-run.
+///
+/// # Errors
+///
+/// Returns [`AgentError`] if a provider call fails, preserving progress so far.
+pub async fn run_limited_with_partial(
+    assistant: &Assistant<'_>,
+    goal: &str,
+    ctx: &Context,
+    host: &mut dyn AgentHost,
+    max_steps: usize,
+) -> std::result::Result<Outcome, AgentError> {
+    let mut req = assistant.request(
+        prompts::AGENT,
+        ctx,
+        vec![ChatMessage::user(redact_secrets(goal))],
+    );
     req.tools = vec![run_command_tool()];
     let mut steps = 0;
+    let mut usage = TokenUsage::default();
     loop {
         host.event(StepEvent::Thinking);
         prune_messages(&mut req.messages, assistant.settings().max_context_tokens);
-        let res = assistant.provider().complete(req.clone()).await?;
+        let res = match complete_streaming_turn(assistant.provider(), req.clone(), host).await {
+            Ok(res) => res,
+            Err(source) => {
+                return Err(AgentError {
+                    source,
+                    messages: req.messages,
+                    steps,
+                    usage,
+                });
+            }
+        };
+        if let Some(u) = res.usage {
+            usage += u;
+        }
         req.messages.push(ChatMessage::assistant(
             res.content.clone(),
             res.tool_calls.clone(),
@@ -204,6 +370,7 @@ pub async fn run_limited(
                 summary: res.content,
                 messages: req.messages,
                 steps,
+                usage,
             });
         }
         if !res.content.trim().is_empty() {
@@ -218,52 +385,27 @@ pub async fn run_limited(
                 continue;
             }
             steps += 1;
-            let command = call.arguments["command"].as_str().unwrap_or_default();
-            let reason = call.arguments["reason"].as_str().unwrap_or_default();
-            let reply = if call.name != "run_command" || command.trim().is_empty() {
-                format!("error: unknown tool `{}` or empty command", call.name)
-            } else {
-                match assistant.check(command, ctx).await {
-                    v @ Verdict::Block { .. } => {
-                        let text = v.to_string();
-                        host.event(StepEvent::Blocked {
-                            step: steps,
-                            command,
-                            reason: text.clone(),
-                        });
-                        format!("not run: {text}")
-                    }
-                    Verdict::Allow => match host.approve(steps, command, reason).await {
-                        Approval::Run => {
-                            let out = host.run(command).await;
-                            host.event(StepEvent::Ran {
-                                step: steps,
-                                command,
-                                output: &out,
-                            });
-                            render(&out)
-                        }
-                        Approval::Skip => "not run: the user declined this command".to_owned(),
-                        Approval::Abort => {
-                            req.messages
-                                .push(ChatMessage::tool(&call.id, "the user stopped the agent"));
-                            return Ok(Outcome {
-                                stop: Stop::Aborted,
-                                summary: String::new(),
-                                messages: req.messages,
-                                steps,
-                            });
-                        }
-                    },
+            match execute_tool_call(assistant, ctx, host, steps, call, &mut usage).await {
+                CallOutcome::Reply(reply) => req.messages.push(ChatMessage::tool(&call.id, reply)),
+                CallOutcome::Abort => {
+                    req.messages
+                        .push(ChatMessage::tool(&call.id, "the user stopped the agent"));
+                    return Ok(Outcome {
+                        stop: Stop::Aborted,
+                        summary: String::new(),
+                        messages: req.messages,
+                        steps,
+                        usage,
+                    });
                 }
-            };
-            req.messages.push(ChatMessage::tool(&call.id, reply));
+            }
             if host.stopped() {
                 return Ok(Outcome {
                     stop: Stop::Aborted,
                     summary: String::new(),
                     messages: req.messages,
                     steps,
+                    usage,
                 });
             }
         }
@@ -273,6 +415,7 @@ pub async fn run_limited(
                 summary: format!("stopped after {max_steps} steps"),
                 messages: req.messages,
                 steps,
+                usage,
             });
         }
     }

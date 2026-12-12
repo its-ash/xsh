@@ -186,10 +186,15 @@ public protocol TerminalViewDelegate: AnyObject {
     /// Updates can be combined before delivery. Text is untrusted plain text.
     func programStatusChanged(source: TerminalView, records: [TerminalProgramStatus])
 
+    // xsh vendor patch: forward OSC 9 / OSC 777 desktop notifications to host delegates
+    func notify(source: TerminalView, title: String, body: String)
+
 }
 
 public extension TerminalViewDelegate {
     func programStatusChanged(source: TerminalView, records: [TerminalProgramStatus]) {}
+    // xsh vendor patch: default empty notification handler
+    func notify(source: TerminalView, title: String, body: String) {}
 }
 #endif
 

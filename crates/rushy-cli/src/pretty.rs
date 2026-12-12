@@ -1,37 +1,188 @@
-//! Terminal formatting for AI answers.
+//! Terminal formatting for AI answers, agent HUD cards, diffs, and Markdown.
 //!
-//! - [`markdown`] renders the Markdown that models write: headings, lists,
-//!   quotes, code blocks, `inline code`, **bold**, and pipe tables, which
-//!   become box-drawn tables that fit the terminal width.
+//! - [`markdown`] renders headings, lists, quotes, fenced code blocks with
+//!   language tags and soft wrapping, `inline code`, **bold** (`**`/`__`),
+//!   *italic* (`*`/`_`), ~~strikethrough~~, `[links](url)` (OSC 8 when colored),
+//!   and pipe tables with column alignment (`:--`, `--:`, `:-:`).
 //! - [`Pal::bubble`] puts an answer in a speech bubble said by the xsh mascot.
-//! - [`Pal::card_head`] and friends draw one agent step as a card.
+//! - [`Pal::step_head`] and friends draw agent steps, diffs, and confirmation bars.
 //!
-//! With the `mono` theme, `NO_COLOR`, or output that is not a terminal there
-//! are no colors. In screen-reader mode only ASCII is used.
+//! With the `mono` theme, `NO_COLOR`, or non-terminal output there are no ANSI
+//! color escapes. In screen-reader mode only ASCII characters are used.
 
 use std::fmt::Write as _;
+use std::io::IsTerminal as _;
 
 use nu_ansi_term::{Color, Style};
 use ratatui::style::Color as Ui;
+use rushy_ai::TokenUsage;
 use rushy_tui::Theme;
 
 /// The widest a block of AI text gets, even on a wide terminal.
 const MAX_WIDTH: usize = 100;
+
+/// Maximum diff body lines shown inside [`Pal::diff_card`] before truncating.
+#[cfg(test)]
+const MAX_DIFF_LINES: usize = 20;
 
 /// Display width of plain text (wide characters count as two columns).
 fn width(s: &str) -> usize {
     ratatui::text::Span::raw(s).width()
 }
 
+fn perceived_luma(r: u8, g: u8, b: u8) -> f32 {
+    0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)
+}
+
 /// Whether `bg` is a light terminal background (high perceived luminance).
 fn is_light_bg(bg: Ui) -> bool {
     match bg {
         Ui::White | Ui::Gray => true,
-        Ui::Rgb(r, g, b) => {
-            let lum = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
-            lum > 140.0
-        }
+        Ui::Rgb(r, g, b) => perceived_luma(r, g, b) > 140.0,
         _ => false,
+    }
+}
+
+fn rel_luminance(r: u8, g: u8, b: u8) -> f32 {
+    let chan = |v: u8| {
+        let s = f32::from(v) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+}
+
+fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
+    let l1 = rel_luminance(a.0, a.1, a.2);
+    let l2 = rel_luminance(b.0, b.1, b.2);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped to 0.0..=255.0 before rounding to u8"
+)]
+fn blend_u8(a: u8, b: u8, t: f32) -> u8 {
+    let v = f32::from(a) * t + f32::from(b) * (1.0 - t);
+    v.round().clamp(0.0, 255.0) as u8
+}
+
+fn to_nu(c: Ui) -> Option<Color> {
+    Some(match c {
+        Ui::Reset => return None,
+        Ui::Black => Color::Black,
+        Ui::Red => Color::Red,
+        Ui::Green => Color::Green,
+        Ui::Yellow => Color::Yellow,
+        Ui::Blue => Color::Blue,
+        Ui::Magenta => Color::Magenta,
+        Ui::Cyan => Color::Cyan,
+        Ui::Gray => Color::LightGray,
+        Ui::DarkGray => Color::DarkGray,
+        Ui::LightRed => Color::LightRed,
+        Ui::LightGreen => Color::LightGreen,
+        Ui::LightYellow => Color::LightYellow,
+        Ui::LightBlue => Color::LightBlue,
+        Ui::LightMagenta => Color::LightMagenta,
+        Ui::LightCyan => Color::LightCyan,
+        Ui::White => Color::White,
+        Ui::Rgb(r, g, b) => Color::Rgb(r, g, b),
+        Ui::Indexed(i) => Color::Fixed(i),
+    })
+}
+
+fn rgb_of(c: Ui) -> Option<(u8, u8, u8)> {
+    match c {
+        Ui::Rgb(r, g, b) => Some((r, g, b)),
+        _ => None,
+    }
+}
+
+fn nu_rgb(c: Color) -> Option<(u8, u8, u8)> {
+    match c {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        _ => None,
+    }
+}
+
+fn blend_color(fg: Color, bg: Ui, weight: f32, fallback: Color) -> Color {
+    match (nu_rgb(fg), rgb_of(bg)) {
+        (Some((fr, fg_, fb)), Some((br, bg_, bb))) => Color::Rgb(
+            blend_u8(fr, br, weight),
+            blend_u8(fg_, bg_, weight),
+            blend_u8(fb, bb, weight),
+        ),
+        _ => fallback,
+    }
+}
+
+fn pill_fg(bg: Color, light: bool) -> Color {
+    match bg {
+        Color::Rgb(r, g, b) => {
+            if perceived_luma(r, g, b) > 145.0 {
+                Color::Rgb(0x0b, 0x0e, 0x14)
+            } else {
+                Color::Rgb(0xff, 0xff, 0xff)
+            }
+        }
+        Color::Yellow | Color::LightYellow | Color::White | Color::LightGray | Color::LightCyan => {
+            Color::Rgb(0x0b, 0x0e, 0x14)
+        }
+        _ if light => Color::Rgb(0xff, 0xff, 0xff),
+        _ => Color::Rgb(0x0b, 0x0e, 0x14),
+    }
+}
+
+fn pick_warn(theme: &Theme, light: bool) -> Color {
+    if let Some(&c) = theme.ansi.get(3)
+        && let Some(nu) = to_nu(c)
+    {
+        let ok = match (rgb_of(c), rgb_of(theme.background)) {
+            (Some(a), Some(b)) => contrast_ratio(a, b) >= 2.8,
+            _ => !light || !matches!(c, Ui::Yellow | Ui::LightYellow),
+        };
+        if ok {
+            return nu;
+        }
+    }
+    if light {
+        Color::Rgb(0xb4, 0x53, 0x09)
+    } else {
+        Color::Rgb(0xfb, 0xbf, 0x24)
+    }
+}
+
+fn pick_secondary(theme: &Theme, accent: Color, light: bool) -> Color {
+    for candidate in [
+        Some(theme.prompt_path),
+        theme.ansi.get(6).copied(),
+        theme.ansi.get(5).copied(),
+        Some(theme.prompt_user),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(nu) = to_nu(candidate)
+            && nu != accent
+        {
+            let legible = match (rgb_of(candidate), rgb_of(theme.background)) {
+                (Some(a), Some(b)) => contrast_ratio(a, b) >= 2.8,
+                _ => true,
+            };
+            if legible {
+                return nu;
+            }
+        }
+    }
+    if light {
+        Color::Rgb(0x0e, 0x74, 0x90)
+    } else {
+        Color::Rgb(0x38, 0xd9, 0xff)
     }
 }
 
@@ -53,6 +204,7 @@ struct Glyphs {
     bullet: &'static str,
     ok: &'static str,
     fail: &'static str,
+    warn: &'static str,
     diamond: &'static str,
     arrow: &'static str,
     prompt: &'static str,
@@ -76,6 +228,7 @@ const UNICODE: Glyphs = Glyphs {
     bullet: "•",
     ok: "✓",
     fail: "✗",
+    warn: "⚠",
     diamond: "◈",
     arrow: "▸",
     prompt: "❯",
@@ -99,6 +252,7 @@ const ASCII: Glyphs = Glyphs {
     bullet: "*",
     ok: "ok",
     fail: "x",
+    warn: "!",
     diamond: "*",
     arrow: ">",
     prompt: ">",
@@ -106,11 +260,7 @@ const ASCII: Glyphs = Glyphs {
     node: "@",
 };
 
-/// Colors and glyphs for AI output.
-///
-/// Uses a dedicated AI color palette (electric violet, holographic cyan, and
-/// cool ice-white on dark terminals; royal indigo, deep teal, and slate on
-/// light terminals) so AI panels and prose stay distinct from shell output.
+/// Colors and glyphs for AI output, derived from the active [`Theme`].
 #[derive(Debug, Clone)]
 pub struct Pal {
     g: Glyphs,
@@ -122,6 +272,8 @@ pub struct Pal {
     text: Style,
     bold: Style,
     italic: Style,
+    strike: Style,
+    link: Style,
     ok: Style,
     warn: Style,
     err: Style,
@@ -154,6 +306,8 @@ impl Pal {
             text: Style::new(),
             bold: Style::new(),
             italic: Style::new(),
+            strike: Style::new(),
+            link: Style::new(),
             ok: Style::new(),
             warn: Style::new(),
             err: Style::new(),
@@ -169,65 +323,76 @@ impl Pal {
         }
     }
 
-    /// Styles derived for `theme` using a dedicated futuristic AI palette.
-    /// `color` is false when the output is not a terminal.
+    /// Theme-aware AI palette derived from `theme`.
+    /// `color` is false when output is not a terminal or `NO_COLOR` is set.
     #[must_use]
     pub fn new(theme: &Theme, ascii: bool, color: bool, width: usize) -> Self {
         let mut p = Self::plain(ascii, width);
         if color && !theme.plain {
             p.color = true;
-            if is_light_bg(theme.background) {
-                let violet = Color::Rgb(0x6d, 0x28, 0xd9);
-                let cyan = Color::Rgb(0x0e, 0x74, 0x90);
-                let ok = Color::Rgb(0x04, 0x78, 0x57);
-                let warn = Color::Rgb(0xb4, 0x53, 0x09);
-                let err = Color::Rgb(0xbe, 0x12, 0x3c);
-                let white = Color::Rgb(0xff, 0xff, 0xff);
-                p.accent = Style::new().fg(violet);
-                p.cyber = Style::new().fg(cyan);
-                p.border = Style::new().fg(Color::Rgb(0x81, 0x8c, 0xf8));
-                p.text = Style::new().fg(Color::Rgb(0x1e, 0x29, 0x3b));
-                p.bold = Style::new().fg(Color::Rgb(0x0f, 0x17, 0x2a)).bold();
-                p.italic = Style::new().fg(Color::Rgb(0x4c, 0x1d, 0x95)).italic();
-                p.ok = Style::new().fg(ok);
-                p.warn = Style::new().fg(warn);
-                p.err = Style::new().fg(err);
-                p.dim = Style::new().fg(Color::Rgb(0x64, 0x74, 0x8b));
-                p.code = Style::new().fg(Color::Rgb(0x03, 0x69, 0xa1));
-                p.pill_auto = Style::new().fg(white).on(cyan).bold();
-                p.pill_ask = Style::new().fg(white).on(violet).bold();
-                p.pill_ok = Style::new().fg(white).on(ok).bold();
-                p.pill_err = Style::new().fg(white).on(err).bold();
-                p.pill_warn = Style::new().fg(white).on(warn).bold();
-                p.selected = Style::new().fg(white).on(violet).bold();
+            let light = is_light_bg(theme.background);
+            let accent = to_nu(theme.accent).unwrap_or(if light {
+                Color::Rgb(0x6d, 0x28, 0xd9)
             } else {
-                let ink = Color::Rgb(0x05, 0x05, 0x0a);
-                let violet = Color::Rgb(0xc0, 0x84, 0xfc);
-                let cyan = Color::Rgb(0x38, 0xd9, 0xff);
-                let ok = Color::Rgb(0x34, 0xd3, 0x99);
-                let warn = Color::Rgb(0xfb, 0xbf, 0x24);
-                let err = Color::Rgb(0xff, 0x4d, 0x6d);
-                p.accent = Style::new().fg(violet);
-                p.cyber = Style::new().fg(cyan);
-                p.border = Style::new().fg(Color::Rgb(0x6d, 0x5c, 0xae));
-                p.text = Style::new().fg(Color::Rgb(0xe2, 0xec, 0xff));
-                p.bold = Style::new().fg(Color::Rgb(0xff, 0xff, 0xff)).bold();
-                p.italic = Style::new().fg(Color::Rgb(0xc4, 0xb5, 0xfd)).italic();
-                p.ok = Style::new().fg(ok);
-                p.warn = Style::new().fg(warn);
-                p.err = Style::new().fg(err);
-                p.dim = Style::new().fg(Color::Rgb(0x88, 0x92, 0xb0));
-                p.code = Style::new().fg(Color::Rgb(0x7d, 0xf9, 0xff));
-                p.pill_auto = Style::new().fg(ink).on(cyan).bold();
-                p.pill_ask = Style::new().fg(ink).on(violet).bold();
-                p.pill_ok = Style::new().fg(ok).on(Color::Rgb(0x0a, 0x29, 0x20)).bold();
-                p.pill_err = Style::new()
-                    .fg(Color::Rgb(0xff, 0xff, 0xff))
-                    .on(Color::Rgb(0xe1, 0x1d, 0x48))
-                    .bold();
-                p.pill_warn = Style::new().fg(ink).on(warn).bold();
-                p.selected = Style::new().fg(ink).on(violet).bold();
-            }
+                Color::Rgb(0xc0, 0x84, 0xfc)
+            });
+            let cyber = pick_secondary(theme, accent, light);
+            let ok = to_nu(theme.success).unwrap_or(if light {
+                Color::Rgb(0x04, 0x78, 0x57)
+            } else {
+                Color::Rgb(0x34, 0xd3, 0x99)
+            });
+            let err = to_nu(theme.error).unwrap_or(if light {
+                Color::Rgb(0xbe, 0x12, 0x3c)
+            } else {
+                Color::Rgb(0xff, 0x4d, 0x6d)
+            });
+            let warn = pick_warn(theme, light);
+            let text = to_nu(theme.foreground).unwrap_or(if light {
+                Color::Rgb(0x1e, 0x29, 0x3b)
+            } else {
+                Color::Rgb(0xe2, 0xec, 0xff)
+            });
+            let border = blend_color(
+                accent,
+                theme.background,
+                if light { 0.65 } else { 0.58 },
+                if light {
+                    Color::Rgb(0x81, 0x8c, 0xf8)
+                } else {
+                    Color::Rgb(0x6d, 0x5c, 0xae)
+                },
+            );
+            let dim = blend_color(
+                text,
+                theme.background,
+                if light { 0.68 } else { 0.60 },
+                if light {
+                    Color::Rgb(0x64, 0x74, 0x8b)
+                } else {
+                    Color::Rgb(0x88, 0x92, 0xb0)
+                },
+            );
+
+            p.accent = Style::new().fg(accent);
+            p.cyber = Style::new().fg(cyber);
+            p.border = Style::new().fg(border);
+            p.text = Style::new().fg(text);
+            p.bold = Style::new().fg(text).bold();
+            p.italic = Style::new().fg(cyber).italic();
+            p.strike = Style::new().fg(dim).strikethrough();
+            p.link = Style::new().fg(accent).underline();
+            p.ok = Style::new().fg(ok);
+            p.warn = Style::new().fg(warn);
+            p.err = Style::new().fg(err);
+            p.dim = Style::new().fg(dim);
+            p.code = Style::new().fg(cyber);
+            p.pill_auto = Style::new().fg(pill_fg(cyber, light)).on(cyber).bold();
+            p.pill_ask = Style::new().fg(pill_fg(accent, light)).on(accent).bold();
+            p.pill_ok = Style::new().fg(pill_fg(ok, light)).on(ok).bold();
+            p.pill_err = Style::new().fg(pill_fg(err, light)).on(err).bold();
+            p.pill_warn = Style::new().fg(pill_fg(warn, light)).on(warn).bold();
+            p.selected = Style::new().fg(pill_fg(accent, light)).on(accent).bold();
         }
         p
     }
@@ -239,11 +404,10 @@ impl Pal {
     }
 
     /// The palette for the current process: the app's theme and settings,
-    /// and the width of the terminal on standard error.
+    /// using `stderr().is_terminal()` so piping stdout keeps stderr HUD color.
     #[must_use]
     pub fn for_app(app: &crate::app::App) -> Self {
-        use std::io::IsTerminal as _;
-        let tty = std::io::stderr().is_terminal() && std::io::stdout().is_terminal();
+        let tty = std::io::stderr().is_terminal();
         let cols = ratatui::crossterm::terminal::size().map_or(80, |(c, _)| usize::from(c));
         Self::new(
             &app.theme,
@@ -265,7 +429,7 @@ impl Pal {
         self.paint(self.bold, text)
     }
 
-    /// Primary AI violet accent, bold.
+    /// Primary theme accent, bold.
     #[must_use]
     pub fn accent_bold(&self, text: &str) -> String {
         self.paint(self.accent.bold(), text)
@@ -277,13 +441,13 @@ impl Pal {
         self.paint(self.dim, text)
     }
 
-    /// Cyber-accented text for HUD telemetry, headers, and spinners.
+    /// Secondary-accented text for HUD telemetry, headers, and spinners.
     #[must_use]
     pub fn cyber(&self, text: &str) -> String {
         self.paint(self.cyber, text)
     }
 
-    /// Bold cyber-accented text.
+    /// Bold secondary-accented text.
     #[must_use]
     pub fn cyber_bold(&self, text: &str) -> String {
         self.paint(self.cyber.bold(), text)
@@ -329,6 +493,44 @@ impl Pal {
             let s = d.as_secs();
             format!("{}m{:02}s", s / 60, s % 60)
         }
+    }
+
+    /// Formats a token count compactly (e.g. `340`, `1.2k`, `1.5M`).
+    #[must_use]
+    pub fn fmt_tokens(n: u64) -> String {
+        if n < 1_000 {
+            n.to_string()
+        } else if n < 1_000_000 {
+            let tenths = (n + 50) / 100;
+            format!("{}.{}k", tenths / 10, tenths % 10)
+        } else {
+            let tenths = (n + 50_000) / 100_000;
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
+    }
+
+    /// Formats a compact token usage summary such as `1.2k in · 340 out`.
+    #[must_use]
+    pub fn fmt_usage(usage: &TokenUsage) -> String {
+        format!(
+            "{} in · {} out",
+            Self::fmt_tokens(usage.input_tokens),
+            Self::fmt_tokens(usage.output_tokens)
+        )
+    }
+
+    /// Styled one-line token usage summary (empty if `usage` is empty).
+    #[must_use]
+    pub fn usage_line(&self, usage: &TokenUsage) -> String {
+        if usage.is_empty() {
+            return String::new();
+        }
+        format!(
+            "{}  {} {}\n",
+            self.rail(),
+            self.dim("tokens:"),
+            self.cyber(&Self::fmt_usage(usage))
+        )
     }
 
     fn rule(&self, n: usize) -> String {
@@ -390,7 +592,7 @@ impl Pal {
         )
     }
 
-    // ------------------------------------------------------------ bubble
+    // ------------------------------------------------------------ bubble & reports
 
     /// `text` (Markdown) in a speech bubble, said by the xsh robot named `who`.
     #[must_use]
@@ -435,24 +637,21 @@ impl Pal {
         elapsed: Option<std::time::Duration>,
         completed: bool,
     ) -> String {
-        let mut md = format!(
-            "### Question\n{}\n\n### Answer\n{}\n",
-            question.trim(),
-            answer.trim()
-        );
-        if !steps.is_empty() {
-            md.push_str("\n### Execution\n| # | Command | Result | Output |\n|---|---|---|---|\n");
-            for (n, s) in steps.iter().enumerate() {
-                let _ = writeln!(
-                    md,
-                    "| {} | {} | {} | {} |",
-                    n + 1,
-                    code_cell(&s.command),
-                    s.result.replace('|', "\\|"),
-                    code_cell(&truncate(&s.output, 60)),
-                );
-            }
-        }
+        self.agent_report_with_usage(question, answer, steps, elapsed, completed, None)
+    }
+
+    /// Like [`Pal::agent_report`], additionally displaying token usage when provided.
+    #[must_use]
+    pub fn agent_report_with_usage(
+        &self,
+        question: &str,
+        answer: &str,
+        steps: &[StepLog],
+        elapsed: Option<std::time::Duration>,
+        completed: bool,
+        usage: Option<&TokenUsage>,
+    ) -> String {
+        let md = build_report_markdown(question, answer, steps);
         let inner = self.width.saturating_sub(4).max(16);
         let mut lines = markdown(&md, inner, self);
         while lines.last().is_some_and(|(_, w)| *w == 0) {
@@ -477,7 +676,11 @@ impl Pal {
             ),
             None => format!(" {} step(s) · {} ", steps.len(), status_mark),
         };
-        let min_w = width(&title_plain) + width(&meta_plain) + 1;
+        let usage_tag = usage
+            .filter(|u| !u.is_empty())
+            .map(|u| format!(" {} ", Self::fmt_usage(u)));
+        let min_w = (width(&title_plain) + width(&meta_plain) + 1)
+            .max(usage_tag.as_deref().map_or(0, |t| width(t) + 2));
         let w = lines
             .iter()
             .map(|(_, lw)| *lw)
@@ -514,13 +717,177 @@ impl Pal {
             let pad = " ".repeat(w.saturating_sub(*lw));
             let _ = writeln!(out, "{} {line}{pad} {}", border(g.v), border(g.v));
         }
+        if let Some(tag) = usage_tag {
+            let bot_fill = (w + 1).saturating_sub(width(&tag)).max(1);
+            let _ = writeln!(
+                out,
+                "{}{}{}{}",
+                border(&format!("{}{}", g.bl, g.h)),
+                self.dim(&tag),
+                border(&self.rule(bot_fill)),
+                border(g.br),
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{}{}{}",
+                border(g.bl),
+                border(&self.rule(w + 2)),
+                border(g.br)
+            );
+        }
+        out
+    }
+
+    // ------------------------------------------------------------ suggest / warnings / diff
+
+    /// Styled safety-refusal banner card for `ai suggest` / `ai fix`.
+    #[must_use]
+    pub fn refused(&self, reason: &str) -> String {
+        let g = &self.g;
+        let left_plain = format!(" {} REFUSED ", g.fail);
+        let badge_plain = " BLOCKED ";
+        let mut out = String::new();
         let _ = writeln!(
             out,
-            "{}{}{}",
-            border(g.bl),
-            border(&self.rule(w + 2)),
-            border(g.br)
+            "{}",
+            self.hud_header_line(
+                &self.paint(self.err.bold(), &left_plain),
+                width(&left_plain),
+                &self.paint(self.pill_err, badge_plain),
+                width(badge_plain),
+            )
         );
+        let inner = self.width.saturating_sub(4).max(16);
+        for line in wrap(
+            &spans_with_mode(reason.trim(), self.color),
+            inner.saturating_sub(2).max(12),
+        ) {
+            let (text, lw) = self.styled_as(&line, self.text);
+            out.push_str(&self.hud_box_row(&format!(" {text}"), lw + 1));
+        }
+        out.push_str(&self.hud_bottom_closed());
+        out
+    }
+
+    /// Styled warning banner card (for safety warnings or cautions).
+    #[must_use]
+    pub fn warning_banner(&self, msg: &str) -> String {
+        let g = &self.g;
+        let left_plain = format!(" {} WARNING ", g.warn);
+        let badge_plain = " CAUTION ";
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{}",
+            self.hud_header_line(
+                &self.paint(self.warn.bold(), &left_plain),
+                width(&left_plain),
+                &self.paint(self.pill_warn, badge_plain),
+                width(badge_plain),
+            )
+        );
+        let inner = self.width.saturating_sub(4).max(16);
+        for line in wrap(
+            &spans_with_mode(msg.trim(), self.color),
+            inner.saturating_sub(2).max(12),
+        ) {
+            let (text, lw) = self.styled_as(&line, self.text);
+            out.push_str(&self.hud_box_row(&format!(" {text}"), lw + 1));
+        }
+        out.push_str(&self.hud_bottom_closed());
+        out
+    }
+
+    /// Single-line styled confirmation pill bar for `ai suggest` / `ai fix`
+    /// with the default choice highlighted.
+    #[must_use]
+    pub fn confirm_bar(&self, allow_insert: bool) -> String {
+        let default_sel = usize::from(!allow_insert);
+        self.confirm_bar_line(allow_insert, default_sel)
+    }
+
+    /// Single-line interactive confirmation pill bar (`Insert / Run / Cancel`
+    /// or `Run / Cancel`), clamped to `self.width`.
+    #[must_use]
+    pub fn confirm_bar_line(&self, allow_insert: bool, selected: usize) -> String {
+        if allow_insert {
+            self.render_pill_bar(
+                &["[I] Insert", "[R] Run", "[C] Cancel"],
+                &["[I]Ins", "[R]Run", "[C]No"],
+                &["I", "R", "C"],
+                selected.min(2),
+            )
+        } else {
+            self.render_pill_bar(
+                &["[R] Run", "[C] Cancel"],
+                &["[R]Run", "[C]No"],
+                &["R", "C"],
+                selected.min(1),
+            )
+        }
+    }
+
+    /// Renders a clean colored unified diff preview card for file edits,
+    /// capped at ~20 diff lines with an overflow note.
+    #[cfg(test)]
+    #[must_use]
+    pub fn diff_card(&self, path: &str, old: &str, new: &str) -> String {
+        let g = &self.g;
+        let ops = compute_diff_ops(old, new);
+        let added = ops.iter().filter(|op| matches!(op, DiffOp::Add(_))).count();
+        let removed = ops.iter().filter(|op| matches!(op, DiffOp::Del(_))).count();
+        let stats_plain = format!(" +{added} -{removed} ");
+        let safe_path = strip_ansi(path);
+        let avail_path = self.width.saturating_sub(width(&stats_plain) + 15).max(8);
+        let path_fit = truncate(&safe_path, avail_path);
+        let title_plain = format!(" {} DIFF · {path_fit} ", g.diamond);
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "{}",
+            self.hud_header_line(
+                &self.paint(self.accent.bold(), &title_plain),
+                width(&title_plain),
+                &self.paint(self.pill_ask, &stats_plain),
+                width(&stats_plain),
+            )
+        );
+
+        let inner = self.width.saturating_sub(4).max(16);
+        let hunks = select_diff_context(&ops, 2);
+        if hunks.is_empty() {
+            let note = "(no changes)";
+            out.push_str(&self.hud_box_row(&format!(" {}", self.dim(note)), width(note) + 1));
+            out.push_str(&self.hud_bottom_closed());
+            return out;
+        }
+
+        let total_shown = hunks.len();
+        let limit = total_shown.min(MAX_DIFF_LINES);
+        for op in &hunks[..limit] {
+            let (prefix, text, style) = match op {
+                DiffOp::Ctx(s) => (" ", s.as_str(), self.dim),
+                DiffOp::Add(s) => ("+", s.as_str(), self.ok),
+                DiffOp::Del(s) => ("-", s.as_str(), self.err),
+                DiffOp::Gap => (" ", "···", self.dim),
+            };
+            let clean_line = strip_ansi(text);
+            let fit = truncate(&clean_line, inner.saturating_sub(2).max(8));
+            let lw = 2 + width(&fit);
+            let styled = self.paint(style, &format!("{prefix} {fit}"));
+            out.push_str(&self.hud_box_row(&styled, lw));
+        }
+        if total_shown > MAX_DIFF_LINES {
+            let extra = total_shown - MAX_DIFF_LINES;
+            let ellipsis = if self.ascii { "..." } else { "…" };
+            let note = format!("{ellipsis} +{extra} more diff line(s)");
+            let fit = truncate(&note, inner.saturating_sub(1).max(8));
+            let lw = 1 + width(&fit);
+            out.push_str(&self.hud_box_row(&format!(" {}", self.dim(&fit)), lw));
+        }
+        out.push_str(&self.hud_bottom_closed());
         out
     }
 
@@ -709,7 +1076,7 @@ impl Pal {
     #[must_use]
     pub fn mode_picker_frame(&self, prompt: &str, selected: usize) -> (String, usize) {
         let g = &self.g;
-        let box_w = self.width.clamp(36, 76);
+        let box_w = self.width.clamp(20, 76);
         let inner = box_w.saturating_sub(4).max(16);
         let border = |s: &str| self.paint(self.border, s);
         let mut lines: Vec<String> = Vec::new();
@@ -804,32 +1171,91 @@ impl Pal {
         (lines.join("\n"), count)
     }
 
-    /// Renders a single-line interactive approval bar (`Run / Skip / Auto / Abort`).
-    #[must_use]
-    pub fn action_bar_line(&self, selected: usize) -> String {
+    fn render_pill_bar(
+        &self,
+        full: &[&str],
+        compact: &[&str],
+        tiny: &[&str],
+        selected: usize,
+    ) -> String {
         let g = &self.g;
-        let items = ["[Y] Run", "[N] Skip", "[F] Auto rest", "[Q] Abort"];
-        let mut parts = Vec::with_capacity(items.len());
-        for (i, label) in items.iter().enumerate() {
-            if i == selected {
-                parts.push(format!(
-                    "{} {}",
-                    self.paint(self.cyber.bold(), g.arrow),
-                    self.selected(&format!(" {label} "))
-                ));
+        let hint = if self.ascii {
+            "(<-/-> Enter)"
+        } else {
+            "(←→ Enter)"
+        };
+        let build = |labels: &[&str], sep: &str, with_hint: bool, tight: bool| -> (String, usize) {
+            let mut parts = Vec::with_capacity(labels.len());
+            let mut vis = width(g.rail) + if tight { 1 } else { 2 };
+            for (i, label) in labels.iter().enumerate() {
+                if i > 0 {
+                    vis += sep.len();
+                }
+                if i == selected {
+                    if tight {
+                        vis += width(label);
+                        parts.push(self.selected(label));
+                    } else {
+                        let pill = format!(" {label} ");
+                        vis += width(g.arrow) + 1 + width(&pill);
+                        parts.push(format!(
+                            "{} {}",
+                            self.paint(self.cyber.bold(), g.arrow),
+                            self.selected(&pill)
+                        ));
+                    }
+                } else if tight {
+                    vis += width(label);
+                    parts.push(self.dim(label));
+                } else {
+                    vis += 2 + width(label);
+                    parts.push(format!("  {}", self.dim(label)));
+                }
+            }
+            let lead = if tight { " " } else { "  " };
+            if with_hint {
+                vis += 2 + width(hint);
+                (
+                    format!(
+                        "{}{lead}{}  {}",
+                        self.rail(),
+                        parts.join(sep),
+                        self.dim(hint)
+                    ),
+                    vis,
+                )
             } else {
-                parts.push(format!("  {}", self.dim(label)));
+                (format!("{}{lead}{}", self.rail(), parts.join(sep)), vis)
+            }
+        };
+
+        for (labels, sep, with_hint, tight) in [
+            (full, "  ", true, false),
+            (full, "  ", false, false),
+            (full, " ", false, true),
+            (compact, " ", false, true),
+            (tiny, " ", false, true),
+        ] {
+            let (line, vis) = build(labels, sep, with_hint, tight);
+            if vis <= self.width {
+                return line;
             }
         }
-        format!(
-            "{}  {}  {}",
-            self.rail(),
-            parts.join("  "),
-            self.dim(if self.ascii {
-                "(<-/-> Enter)"
-            } else {
-                "(←→ Enter)"
-            })
+        // Final fallback for ultra-narrow panes: show only the active label.
+        let active = full.get(selected).copied().unwrap_or_default();
+        let fit = truncate(active, self.width.saturating_sub(3).max(4));
+        format!("{} {}", self.rail(), self.selected(&fit))
+    }
+
+    /// Renders a single-line interactive approval bar (`Run / Skip / Auto / Abort`),
+    /// clamped to `self.width` so narrow terminals never wrap.
+    #[must_use]
+    pub fn action_bar_line(&self, selected: usize) -> String {
+        self.render_pill_bar(
+            &["[Y] Run", "[N] Skip", "[F] Auto rest", "[Q] Abort"],
+            &["[Y]Run", "[N]Skip", "[F]Auto", "[Q]Quit"],
+            &["Y", "N", "F", "Q"],
+            selected.min(3),
         )
     }
 
@@ -911,13 +1337,17 @@ impl Pal {
                 s.push(' ');
                 w += 1;
             }
-            let style = match t.kind {
-                Kind::Plain => self.text,
-                Kind::Bold => self.bold,
-                Kind::Italic => self.italic,
-                Kind::Code => self.code,
-            };
-            s.push_str(&self.paint(style, &t.text));
+            match &t.kind {
+                Kind::Plain => s.push_str(&self.paint(self.text, &t.text)),
+                Kind::Bold => s.push_str(&self.paint(self.bold, &t.text)),
+                Kind::Italic => s.push_str(&self.paint(self.italic, &t.text)),
+                Kind::Strike => s.push_str(&self.paint(self.strike, &t.text)),
+                Kind::Code => s.push_str(&self.paint(self.code, &t.text)),
+                Kind::Link(url) => {
+                    let styled_label = self.paint(self.link, &t.text);
+                    s.push_str(&crate::term::hyperlink(url, &styled_label, self.color));
+                }
+            }
             w += width(&t.text);
         }
         (s, w)
@@ -964,6 +1394,149 @@ impl StepLog {
             .map(|l| l.trim().to_owned())
             .unwrap_or_default()
     }
+}
+
+// ------------------------------------------------------------ diff engine
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiffOp {
+    Ctx(String),
+    Add(String),
+    Del(String),
+    Gap,
+}
+
+#[cfg(test)]
+fn compute_diff_ops(old: &str, new: &str) -> Vec<DiffOp> {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    if a == b {
+        return Vec::new();
+    }
+    let mut prefix = 0;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < (a.len() - prefix)
+        && suffix < (b.len() - prefix)
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut ops = Vec::with_capacity(a.len().max(b.len()));
+    for &line in &a[..prefix] {
+        ops.push(DiffOp::Ctx(line.to_owned()));
+    }
+    let mid_a = &a[prefix..a.len() - suffix];
+    let mid_b = &b[prefix..b.len() - suffix];
+
+    if mid_a.len().saturating_mul(mid_b.len()) <= 200_000 {
+        lcs_diff(mid_a, mid_b, &mut ops);
+    } else {
+        for &line in mid_a {
+            ops.push(DiffOp::Del(line.to_owned()));
+        }
+        for &line in mid_b {
+            ops.push(DiffOp::Add(line.to_owned()));
+        }
+    }
+
+    for &line in &a[a.len() - suffix..] {
+        ops.push(DiffOp::Ctx(line.to_owned()));
+    }
+    ops
+}
+
+#[cfg(test)]
+fn lcs_diff(old_lines: &[&str], new_lines: &[&str], out: &mut Vec<DiffOp>) {
+    let old_len = old_lines.len();
+    let new_len = new_lines.len();
+    let cols = new_len + 1;
+    let mut dp = vec![0u32; (old_len + 1) * cols];
+    for row in (0..old_len).rev() {
+        for col in (0..new_len).rev() {
+            dp[row * cols + col] = if old_lines[row] == new_lines[col] {
+                dp[(row + 1) * cols + (col + 1)] + 1
+            } else {
+                dp[(row + 1) * cols + col].max(dp[row * cols + (col + 1)])
+            };
+        }
+    }
+    let (mut row, mut col) = (0, 0);
+    while row < old_len && col < new_len {
+        if old_lines[row] == new_lines[col] {
+            out.push(DiffOp::Ctx(old_lines[row].to_owned()));
+            row += 1;
+            col += 1;
+        } else if dp[(row + 1) * cols + col] >= dp[row * cols + (col + 1)] {
+            out.push(DiffOp::Del(old_lines[row].to_owned()));
+            row += 1;
+        } else {
+            out.push(DiffOp::Add(new_lines[col].to_owned()));
+            col += 1;
+        }
+    }
+    while row < old_len {
+        out.push(DiffOp::Del(old_lines[row].to_owned()));
+        row += 1;
+    }
+    while col < new_len {
+        out.push(DiffOp::Add(new_lines[col].to_owned()));
+        col += 1;
+    }
+}
+
+#[cfg(test)]
+fn select_diff_context(ops: &[DiffOp], ctx: usize) -> Vec<DiffOp> {
+    let mut keep = vec![false; ops.len()];
+    for (idx, op) in ops.iter().enumerate() {
+        if matches!(op, DiffOp::Add(_) | DiffOp::Del(_)) {
+            let start = idx.saturating_sub(ctx);
+            let end = (idx + ctx + 1).min(ops.len());
+            for slot in &mut keep[start..end] {
+                *slot = true;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut in_gap = false;
+    for (idx, op) in ops.iter().enumerate() {
+        if keep[idx] {
+            if in_gap && !out.is_empty() {
+                out.push(DiffOp::Gap);
+            }
+            in_gap = false;
+            out.push(op.clone());
+        } else if !out.is_empty() {
+            in_gap = true;
+        }
+    }
+    out
+}
+
+fn build_report_markdown(question: &str, answer: &str, steps: &[StepLog]) -> String {
+    let mut md = format!(
+        "### Question\n{}\n\n### Answer\n{}\n",
+        question.trim(),
+        answer.trim()
+    );
+    if !steps.is_empty() {
+        md.push_str("\n### Execution\n| # | Command | Result | Output |\n|---|---|---|---|\n");
+        for (n, s) in steps.iter().enumerate() {
+            let _ = writeln!(
+                md,
+                "| {} | {} | {} | {} |",
+                n + 1,
+                code_cell(&s.command),
+                s.result.replace('|', "\\|"),
+                code_cell(&truncate(&s.output, 60)),
+            );
+        }
+    }
+    md
 }
 
 /// `text` as a table cell shown literally: in a code span (so `*` is not
@@ -1042,12 +1615,14 @@ fn strip_ansi(s: &str) -> String {
 
 // ---------------------------------------------------------------- inline Markdown
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Kind {
     Plain,
     Bold,
     Italic,
+    Strike,
     Code,
+    Link(String),
 }
 
 /// A word with its style, and whether a space comes before it.
@@ -1058,22 +1633,122 @@ struct Tok {
     space: bool,
 }
 
-/// Splits `text` into styled words: `code`, **bold**, *italic*. Unclosed
-/// markers stay as literal text.
+/// Tries to parse `[label](url)` starting at `chars[i] == '['`.
+/// Returns `(label, url, next_index)` on success.
+fn parse_md_link(chars: &[char], i: usize) -> Option<(String, String, usize)> {
+    if chars.get(i) != Some(&'[') {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < chars.len() {
+        if chars[j] == '[' {
+            return None;
+        }
+        if chars[j] == ']' {
+            break;
+        }
+        j += 1;
+    }
+    if j == i + 1 || chars.get(j) != Some(&']') || chars.get(j + 1) != Some(&'(') {
+        return None;
+    }
+    let label: String = chars[i + 1..j].iter().collect();
+    let url_start = j + 2;
+    let mut k = url_start;
+    let mut depth = 0usize;
+    while k < chars.len() {
+        let ch = chars[k];
+        if ch.is_whitespace() || ch.is_control() {
+            return None;
+        }
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            if depth == 0 {
+                break;
+            }
+            depth -= 1;
+        }
+        k += 1;
+    }
+    if k == url_start || chars.get(k) != Some(&')') {
+        return None;
+    }
+    let url: String = chars[url_start..k].iter().collect();
+    Some((label, url, k + 1))
+}
+
 fn spans(text: &str) -> Vec<Tok> {
+    spans_with_mode(text, true)
+}
+
+/// Splits `text` into styled words: `` `code` ``, `**bold**`, `__bold__`,
+/// `*italic*`, `_italic_`, `~~strike~~`, and `[label](url)`. Unclosed markers
+/// stay as literal text.
+fn spans_with_mode(text: &str, osc8_links: bool) -> Vec<Tok> {
     let chars: Vec<char> = text.chars().collect();
     let mut runs: Vec<(String, Kind)> = Vec::new();
     let mut plain = String::new();
     let mut i = 0;
-    let find = |from: usize, pat: &[char]| -> Option<usize> {
-        (from..chars.len().saturating_sub(pat.len() - 1)).find(|&j| chars[j..j + pat.len()] == *pat)
+
+    let find_pat = |from: usize, pat: &[char], word_boundary: bool| -> Option<usize> {
+        let limit = chars.len().saturating_sub(pat.len() - 1);
+        (from..limit).find(|&j| {
+            if chars[j..j + pat.len()] != *pat {
+                return false;
+            }
+            if word_boundary {
+                let prev_ok = j > from && !chars[j - 1].is_whitespace();
+                let next_ok = chars
+                    .get(j + pat.len())
+                    .is_none_or(|n| !n.is_alphanumeric());
+                prev_ok && next_ok
+            } else {
+                true
+            }
+        })
     };
+
     while i < chars.len() {
         let c = chars[i];
-        let (pat, kind): (&[char], Kind) = match c {
-            '`' => (&['`'], Kind::Code),
-            '*' if chars.get(i + 1) == Some(&'*') => (&['*', '*'], Kind::Bold),
-            '*' if chars.get(i + 1).is_some_and(|n| !n.is_whitespace()) => (&['*'], Kind::Italic),
+        if c == '['
+            && let Some((label, url, next_i)) = parse_md_link(&chars, i)
+        {
+            if !plain.is_empty() {
+                runs.push((std::mem::take(&mut plain), Kind::Plain));
+            }
+            if osc8_links {
+                runs.push((label, Kind::Link(url)));
+            } else if label == url {
+                runs.push((label, Kind::Plain));
+            } else {
+                runs.push((format!("{label} ({url})"), Kind::Plain));
+            }
+            i = next_i;
+            continue;
+        }
+
+        let prev_is_alnum = i > 0 && chars[i - 1].is_alphanumeric();
+        let (pat, kind, boundary): (&[char], Kind, bool) = match c {
+            '`' => (&['`'], Kind::Code, false),
+            '*' if chars.get(i + 1) == Some(&'*') => (&['*', '*'], Kind::Bold, false),
+            '*' if chars.get(i + 1).is_some_and(|n| !n.is_whitespace()) => {
+                (&['*'], Kind::Italic, false)
+            }
+            '_' if !prev_is_alnum
+                && chars.get(i + 1) == Some(&'_')
+                && chars.get(i + 2).is_some_and(|n| !n.is_whitespace()) =>
+            {
+                (&['_', '_'], Kind::Bold, true)
+            }
+            '_' if !prev_is_alnum && chars.get(i + 1).is_some_and(|n| !n.is_whitespace()) => {
+                (&['_'], Kind::Italic, true)
+            }
+            '~' if chars.get(i + 1) == Some(&'~')
+                && chars.get(i + 2).is_some_and(|n| !n.is_whitespace()) =>
+            {
+                (&['~', '~'], Kind::Strike, false)
+            }
             _ => {
                 plain.push(c);
                 i += 1;
@@ -1081,7 +1756,7 @@ fn spans(text: &str) -> Vec<Tok> {
             }
         };
         let start = i + pat.len();
-        if let Some(end) = find(start, pat).filter(|&end| end > start) {
+        if let Some(end) = find_pat(start, pat, boundary).filter(|&end| end > start) {
             if !plain.is_empty() {
                 runs.push((std::mem::take(&mut plain), Kind::Plain));
             }
@@ -1095,6 +1770,10 @@ fn spans(text: &str) -> Vec<Tok> {
     if !plain.is_empty() {
         runs.push((plain, Kind::Plain));
     }
+    runs_to_tokens(runs)
+}
+
+fn runs_to_tokens(runs: Vec<(String, Kind)>) -> Vec<Tok> {
     // Words keep their run's style; a space is kept only where the text had one.
     let mut toks: Vec<Tok> = Vec::new();
     let mut space = false;
@@ -1105,7 +1784,7 @@ fn spans(text: &str) -> Vec<Tok> {
                 if !word.is_empty() {
                     toks.push(Tok {
                         text: std::mem::take(&mut word),
-                        kind,
+                        kind: kind.clone(),
                         space,
                     });
                 }
@@ -1181,7 +1860,7 @@ fn wrap(toks: &[Tok], max: usize) -> Vec<Vec<Tok>> {
             };
             lines.push(vec![Tok {
                 text: head,
-                kind: t.kind,
+                kind: t.kind.clone(),
                 space: false,
             }]);
             t.text = more;
@@ -1194,11 +1873,71 @@ fn wrap(toks: &[Tok], max: usize) -> Vec<Vec<Tok>> {
     lines
 }
 
+/// Soft-wraps a single line of code into chunks of at most `max` display columns,
+/// preserving every character instead of truncating with `…`.
+fn wrap_code_line(s: &str, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    if s.is_empty() || width(s) <= max {
+        return vec![s.to_owned()];
+    }
+    let mut out = Vec::new();
+    let mut rem = s;
+    while !rem.is_empty() {
+        if width(rem) <= max {
+            out.push(rem.to_owned());
+            break;
+        }
+        let mut cut = 0usize;
+        let mut last_space = None;
+        let mut col = 0usize;
+        for (idx, c) in rem.char_indices() {
+            let cw = width(c.encode_utf8(&mut [0; 4]));
+            if col + cw > max {
+                break;
+            }
+            col += cw;
+            cut = idx + c.len_utf8();
+            if c == ' ' && col >= max / 2 {
+                last_space = Some(cut);
+            }
+        }
+        if cut == 0 {
+            let first = rem.chars().next().map_or(rem.len(), char::len_utf8);
+            cut = first;
+        }
+        let split_at = last_space.unwrap_or(cut);
+        out.push(rem[..split_at].trim_end_matches(' ').to_owned());
+        rem = &rem[split_at..];
+    }
+    out
+}
+
 // ---------------------------------------------------------------- block Markdown
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Left,
+    Right,
+    Center,
+}
 
 fn is_table_sep(line: &str) -> bool {
     let t = line.trim();
     t.contains('-') && t.contains('|') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+}
+
+fn table_alignments(sep_line: &str) -> Vec<Align> {
+    cells(sep_line)
+        .into_iter()
+        .map(|c| {
+            let t = c.trim();
+            match (t.starts_with(':'), t.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            }
+        })
+        .collect()
 }
 
 /// The cells of a table row. `\|` is a literal `|` inside a cell.
@@ -1248,18 +1987,71 @@ fn list_item(line: &str) -> Option<(usize, String, &str)> {
     None
 }
 
-/// Renders the fenced code block that starts at `lines[start]` and returns
-/// the index of the line after it.
+/// Renders the fenced code block that starts at `lines[start]` with a language
+/// header border and soft-wrapped lines, returning the index after the fence.
 fn code_block(lines: &[&str], start: usize, max: usize, pal: &Pal, out: &mut Vec<Out>) -> usize {
-    let fence = &lines[start].trim()[..3];
-    let bar = pal.paint(pal.border, pal.g.v);
+    let trimmed_open = lines[start].trim();
+    let fence = &trimmed_open[..3];
+    let fence_ch = trimmed_open.chars().next().unwrap_or('`');
+    let lang_raw = trimmed_open
+        .trim_start_matches(fence_ch)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default();
+    let lang = strip_ansi(lang_raw);
+    let g = &pal.g;
+    let bar = pal.paint(pal.border, g.v);
+    let inner_max = max.saturating_sub(2).max(1);
+
+    let mut wrapped: Vec<String> = Vec::new();
     let mut i = start + 1;
     while i < lines.len() && !lines[i].trim().starts_with(fence) {
-        let code = truncate(&strip_ansi(lines[i]), max.saturating_sub(2));
-        let w = width(&code) + 2;
-        out.push((format!("{bar} {}", pal.paint(pal.code, &code)), w));
+        let cleaned = strip_ansi(lines[i]);
+        wrapped.extend(wrap_code_line(&cleaned, inner_max));
         i += 1;
     }
+
+    let max_body_w = wrapped.iter().map(|l| width(l) + 2).max().unwrap_or(8);
+    let tag_plain = if lang.is_empty() {
+        String::new()
+    } else {
+        format!(" {lang} ")
+    };
+    let min_top = if tag_plain.is_empty() {
+        6
+    } else {
+        width(&tag_plain) + 4
+    };
+    let frame_w = max_body_w.max(min_top).min(max);
+
+    if tag_plain.is_empty() {
+        let top_rule = format!("{}{}", g.tl, pal.rule(frame_w.saturating_sub(1)));
+        out.push((pal.paint(pal.border, &top_rule), frame_w));
+    } else {
+        let fill = frame_w.saturating_sub(width(&tag_plain) + 2).max(2);
+        let top = format!(
+            "{}{}{}",
+            pal.paint(pal.border, &format!("{}{}", g.tl, g.h)),
+            pal.paint(pal.cyber.bold(), &tag_plain),
+            pal.paint(pal.border, &pal.rule(fill)),
+        );
+        let top_w = 2 + width(&tag_plain) + fill;
+        out.push((top, top_w));
+    }
+
+    for line in &wrapped {
+        let w = width(line) + 2;
+        out.push((format!("{bar} {}", pal.paint(pal.code, line)), w));
+    }
+
+    let bot_w = frame_w.max(if tag_plain.is_empty() {
+        6
+    } else {
+        width(&tag_plain) + 4
+    });
+    let bot_rule = format!("{}{}", g.bl, pal.rule(bot_w.saturating_sub(1)));
+    out.push((pal.paint(pal.border, &bot_rule), bot_w));
+
     i + 1
 }
 
@@ -1276,7 +2068,11 @@ pub fn markdown(text: &str, max: usize, pal: &Pal) -> Vec<Out> {
         }
         let joined = para.join(" ");
         para.clear();
-        out.extend(wrap(&spans(&joined), max).iter().map(|l| pal.styled(l)));
+        out.extend(
+            wrap(&spans_with_mode(&joined, pal.color), max)
+                .iter()
+                .map(|l| pal.styled(l)),
+        );
     };
     let blank = |out: &mut Vec<Out>| {
         if out.last().is_some_and(|(_, w)| *w > 0) {
@@ -1297,13 +2093,14 @@ pub fn markdown(text: &str, max: usize, pal: &Pal) -> Vec<Out> {
         if trimmed.starts_with('|') && lines.get(i + 1).is_some_and(|next| is_table_sep(next)) {
             flush(&mut para, &mut out);
             let head = cells(line);
+            let aligns = table_alignments(lines[i + 1]);
             let mut rows = Vec::new();
             i += 2;
             while i < lines.len() && lines[i].trim().starts_with('|') {
                 rows.push(cells(lines[i]));
                 i += 1;
             }
-            out.extend(table(&head, &rows, max, pal));
+            out.extend(table(&head, &aligns, &rows, max, pal));
             continue;
         }
         if trimmed.is_empty() {
@@ -1312,7 +2109,7 @@ pub fn markdown(text: &str, max: usize, pal: &Pal) -> Vec<Out> {
         } else if trimmed.starts_with('#') && trimmed.trim_start_matches('#').starts_with(' ') {
             flush(&mut para, &mut out);
             let heading = trimmed.trim_start_matches('#').trim();
-            for words in wrap(&spans(heading), max) {
+            for words in wrap(&spans_with_mode(heading, pal.color), max) {
                 out.push(pal.styled_as(&words, pal.accent.bold()));
             }
         } else if matches!(trimmed, "---" | "***" | "___") {
@@ -1321,7 +2118,10 @@ pub fn markdown(text: &str, max: usize, pal: &Pal) -> Vec<Out> {
         } else if let Some(quote) = trimmed.strip_prefix('>') {
             flush(&mut para, &mut out);
             let bar = pal.paint(pal.border, pal.g.v);
-            for words in wrap(&spans(quote.trim()), max.saturating_sub(2)) {
+            for words in wrap(
+                &spans_with_mode(quote.trim(), pal.color),
+                max.saturating_sub(2),
+            ) {
                 let (text, cols) = pal.styled_as(&words, pal.dim);
                 out.push((format!("{bar} {text}"), cols + 2));
             }
@@ -1334,7 +2134,7 @@ pub fn markdown(text: &str, max: usize, pal: &Pal) -> Vec<Out> {
             };
             let lead = " ".repeat(indent.min(8));
             let mw = width(&lead) + width(&marker) + 1;
-            for (n, words) in wrap(&spans(body), max.saturating_sub(mw))
+            for (n, words) in wrap(&spans_with_mode(body, pal.color), max.saturating_sub(mw))
                 .iter()
                 .enumerate()
             {
@@ -1358,14 +2158,23 @@ pub fn markdown(text: &str, max: usize, pal: &Pal) -> Vec<Out> {
     out
 }
 
-/// A pipe table drawn with box characters, with its columns shrunk and the
-/// cells wrapped to fit `max` columns.
-fn table(head: &[String], rows: &[Vec<String>], max: usize, pal: &Pal) -> Vec<Out> {
+/// A pipe table drawn with box characters, honoring column alignments and
+/// wrapping cells to fit `max` columns.
+fn table(
+    head: &[String],
+    aligns: &[Align],
+    rows: &[Vec<String>],
+    max: usize,
+    pal: &Pal,
+) -> Vec<Out> {
     let n = head
         .len()
         .max(rows.iter().map(Vec::len).max().unwrap_or(0))
         .max(1);
-    let cell = |r: &[String], c: usize| r.get(c).map_or_else(Vec::new, |s| spans(s));
+    let cell = |r: &[String], c: usize| {
+        r.get(c)
+            .map_or_else(Vec::new, |s| spans_with_mode(s, pal.color))
+    };
     let natural = |toks: &[Tok]| pal.styled(toks).1;
     let mut widths: Vec<usize> = (0..n)
         .map(|c| {
@@ -1411,8 +2220,17 @@ fn table(head: &[String], rows: &[Vec<String>], max: usize, pal: &Pal) -> Vec<Ou
                             pal.styled(l)
                         }
                     });
-                    let pad = " ".repeat(widths[c].saturating_sub(w));
-                    let _ = write!(s, " {text}{pad} {bar}");
+                    let rem = widths[c].saturating_sub(w);
+                    let align = aligns.get(c).copied().unwrap_or(Align::Left);
+                    let (lpad, rpad) = match align {
+                        Align::Left => (String::new(), " ".repeat(rem)),
+                        Align::Right => (" ".repeat(rem), String::new()),
+                        Align::Center => {
+                            let left = rem / 2;
+                            (" ".repeat(left), " ".repeat(rem - left))
+                        }
+                    };
+                    let _ = write!(s, " {lpad}{text}{rpad} {bar}");
                 }
                 (s, total)
             })
@@ -1443,7 +2261,7 @@ mod tests {
     fn widths_match_text() {
         let pal = Pal::plain(false, 80);
         for (s, w) in markdown(
-            "# Title\n\n- **one** `two`\n1. three\n\n| a | b |\n|---|---|\n| x | yy |",
+            "# Title\n\n- **one** `two` ~~old~~ _em_ __strong__ [docs](https://x.test)\n1. three\n\n```rust\nlet x = 1;\n```\n\n| a | b | c |\n|:--|:-:|--:|\n| x | y | zz |",
             40,
             &pal,
         ) {
@@ -1457,8 +2275,30 @@ mod tests {
             render("use `ls -la` **now** and *maybe*", 80),
             ["use ls -la now and maybe"]
         );
+        assert_eq!(
+            render("use __strong__, _italic_, ~~strike~~, and foo_bar_baz", 80),
+            ["use strong, italic, strike, and foo_bar_baz"]
+        );
         assert_eq!(render("2 * 3 and a ** b", 80), ["2 * 3 and a ** b"]);
         assert_eq!(render("unclosed `tick", 80), ["unclosed `tick"]);
+        assert_eq!(
+            render("see [xsh docs](https://xsh.dev) now", 80),
+            ["see xsh docs (https://xsh.dev) now"]
+        );
+    }
+
+    #[test]
+    fn colored_markdown_emits_osc8_links_and_strike() -> anyhow::Result<()> {
+        let theme = Theme::builtin("tokyo-night")?;
+        let pal = Pal::new(&theme, false, true, 80);
+        let ans = pal.answer("visit [docs](https://example.com) and ~~old~~");
+        assert!(ans.contains("\x1b]8;;https://example.com\x1b\\"), "{ans:?}");
+        assert!(ans.contains("docs"), "{ans:?}");
+        assert!(
+            ans.contains("\x1b[9;"),
+            "strikethrough SGR missing: {ans:?}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -1468,19 +2308,19 @@ mod tests {
     }
 
     #[test]
-    fn tables_get_boxes_and_fit() {
+    fn tables_honor_alignments_and_fit() {
         let out = render(
-            "| Router | OpenRouter |\n|:--|--:|\n| TP-Link Archer | no |",
+            "| Router | Mid | OpenRouter |\n|:--|:-:|--:|\n| TP-Link Archer | ok | no |",
             80,
         );
         assert_eq!(
             out,
             [
-                "╭────────────────┬────────────╮",
-                "│ Router         │ OpenRouter │",
-                "├────────────────┼────────────┤",
-                "│ TP-Link Archer │ no         │",
-                "╰────────────────┴────────────╯",
+                "╭────────────────┬─────┬────────────╮",
+                "│ Router         │ Mid │ OpenRouter │",
+                "├────────────────┼─────┼────────────┤",
+                "│ TP-Link Archer │ ok  │         no │",
+                "╰────────────────┴─────┴────────────╯",
             ]
         );
         let narrow = render(
@@ -1492,9 +2332,25 @@ mod tests {
     }
 
     #[test]
-    fn code_blocks_keep_lines() {
+    fn code_blocks_show_lang_tag_and_soft_wrap() {
         let out = render("run:\n```sh\nls  -la\n```\ndone", 40);
-        assert_eq!(out, ["run:", "│ ls  -la", "done"]);
+        assert_eq!(out[0], "run:");
+        assert!(out[1].starts_with("╭─ sh ─"), "{out:?}");
+        assert_eq!(out[2], "│ ls  -la");
+        assert!(out[3].starts_with("╰──"), "{out:?}");
+        assert_eq!(out[4], "done");
+
+        let long_code = "```rust\nlet very_long_identifier = compute_something(alpha, beta);\n```";
+        let wrapped = render(long_code, 24);
+        assert!(
+            wrapped.iter().all(|l| !l.contains('…')),
+            "must soft-wrap, not truncate: {wrapped:?}"
+        );
+        assert!(wrapped.iter().all(|l| width(l) <= 24), "{wrapped:?}");
+        assert!(
+            wrapped.len() >= 5,
+            "should wrap onto multiple code lines: {wrapped:?}"
+        );
     }
 
     #[test]
@@ -1578,10 +2434,23 @@ mod tests {
             bar.contains("[Y] Run") && bar.contains("[F] Auto rest"),
             "{bar}"
         );
+        for narrow_w in [20, 30, 45, 60] {
+            let narrow = Pal::plain(false, narrow_w);
+            let b = narrow.action_bar_line(2);
+            assert!(
+                width(&b) <= narrow.width,
+                "action bar overflow at {narrow_w}: {b:?}"
+            );
+            let cb = narrow.confirm_bar_line(true, 0);
+            assert!(
+                width(&cb) <= narrow.width,
+                "confirm bar overflow at {narrow_w}: {cb:?}"
+            );
+        }
     }
 
     #[test]
-    fn agent_report_has_question_answer_and_steps() {
+    fn agent_report_has_question_answer_steps_and_usage() {
         let pal = Pal::plain(false, 100);
         let steps = [
             StepLog {
@@ -1595,7 +2464,18 @@ mod tests {
                 output: String::new(),
             },
         ];
-        let r = pal.agent_report("which router?", "**TP-Link**", &steps, None, true);
+        let usage = TokenUsage {
+            input_tokens: 1200,
+            output_tokens: 340,
+        };
+        let r = pal.agent_report_with_usage(
+            "which router?",
+            "**TP-Link**",
+            &steps,
+            None,
+            true,
+            Some(&usage),
+        );
         let lines: Vec<&str> = r.lines().collect();
         assert!(lines[0].contains("XSH AGENT // COMPLETE"), "{r}");
         assert!(lines[0].contains("2 step(s)"), "{r}");
@@ -1610,26 +2490,70 @@ mod tests {
             "the pipe in the command stays in one cell: {r}"
         );
         assert!(r.contains("│ 2 │ ls *.txt"), "globs are not italics: {r}");
+        assert!(r.contains("1.2k in · 340 out"), "{r}");
         assert_eq!(cells(r"| a \| b | c |"), ["a | b", "c"]);
+        assert!(pal.usage_line(&usage).contains("1.2k in · 340 out"));
+        assert!(pal.usage_line(&TokenUsage::default()).is_empty());
     }
 
     #[test]
-    fn dedicated_ai_palette_distinguishes_dark_light_and_plain() -> anyhow::Result<()> {
-        let dark = Theme::builtin("neon")?;
-        let dark_pal = Pal::new(&dark, false, true, 72);
-        let dark_ans = dark_pal.answer("Hello world");
-        // Dark AI prose uses cool ice-white (#e2ecff = 226;236;255), distinct from shell neon green.
-        assert!(dark_ans.contains("38;2;226;236;255"), "{dark_ans:?}");
-        assert!(!dark_ans.contains("38;2;20;255;177"), "{dark_ans:?}");
-        let dark_banner = dark_pal.agent_banner("scan", true, 50, "~/code");
-        // Electric violet accent (#c084fc = 192;132;252) and cyan auto pill (#38d9ff = 56;217;255).
-        assert!(dark_banner.contains("38;2;192;132;252"), "{dark_banner:?}");
-        assert!(dark_banner.contains("48;2;56;217;255"), "{dark_banner:?}");
+    fn refused_warning_and_diff_card_render() {
+        let pal = Pal::plain(false, 64);
+        let ref_card = pal.refused("rm -rf / is destructive");
+        assert!(
+            ref_card.contains("REFUSED")
+                && ref_card.contains("BLOCKED")
+                && ref_card.contains("destructive")
+        );
+        let warn_card = pal.warning_banner("writes outside repo");
+        assert!(
+            warn_card.contains("WARNING")
+                && warn_card.contains("CAUTION")
+                && warn_card.contains("writes outside repo")
+        );
+        assert!(pal.confirm_bar(true).contains("[I] Insert"));
+        assert!(!pal.confirm_bar(false).contains("[I] Insert"));
+
+        let old = "a\nb\nc\nd\n";
+        let new = "a\nb2\nc\nd\ne\n";
+        let diff = pal.diff_card("src/lib.rs", old, new);
+        assert!(diff.contains("DIFF · src/lib.rs"), "{diff}");
+        assert!(diff.contains("+2 -1"), "{diff}");
+        assert!(
+            diff.contains("- b") && diff.contains("+ b2") && diff.contains("+ e"),
+            "{diff}"
+        );
+
+        // Overflow note when > 20 diff lines.
+        let mut big_old = String::new();
+        let mut big_new = String::new();
+        for i in 0..30 {
+            let _ = writeln!(big_old, "old-{i}");
+            let _ = writeln!(big_new, "new-{i}");
+        }
+        let big_diff = pal.diff_card("big.txt", &big_old, &big_new);
+        assert!(big_diff.contains("more diff line(s)"), "{big_diff}");
+    }
+
+    #[test]
+    fn theme_aware_palette_adapts_to_active_theme() -> anyhow::Result<()> {
+        let tokyo = Theme::builtin("tokyo-night")?;
+        let tokyo_pal = Pal::new(&tokyo, false, true, 72);
+        let tokyo_ans = tokyo_pal.answer("Hello world");
+        // tokyo-night foreground #c0caf5 = 192;202;245
+        assert!(tokyo_ans.contains("38;2;192;202;245"), "{tokyo_ans:?}");
+        let tokyo_banner = tokyo_pal.agent_banner("scan", false, 10, "~/code");
+        // tokyo-night accent #7aa2f7 = 122;162;247
+        assert!(
+            tokyo_banner.contains("38;2;122;162;247"),
+            "{tokyo_banner:?}"
+        );
 
         let light = Theme::builtin("solarized-light")?;
         let light_pal = Pal::new(&light, false, true, 72);
         let light_ans = light_pal.answer("Hello world");
-        assert!(light_ans.contains("38;2;30;41;59"), "{light_ans:?}");
+        // solarized-light foreground #657b83 = 101;123;131
+        assert!(light_ans.contains("38;2;101;123;131"), "{light_ans:?}");
 
         let mono = Theme::builtin("mono")?;
         let mono_pal = Pal::new(&mono, false, true, 72);

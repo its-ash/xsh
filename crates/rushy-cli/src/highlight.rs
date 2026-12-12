@@ -1,74 +1,94 @@
-//! Syntax colors for the command line, taken from the active theme.
+//! Syntax colors for the command line, derived from the active theme via [`crate::look::Look`].
 
-use nu_ansi_term::{Color, Style};
-use ratatui::style::Color as TuiColor;
-
+use nu_ansi_term::Style;
 use rushy_tui::Theme;
 
-/// Styles for each kind of token.
-#[derive(Debug, Clone, Default)]
-pub struct Colors {
-    pub command: Style,
-    pub builtin: Style,
-    pub unknown: Style,
-    pub flag: Style,
-    pub string: Style,
-    pub var: Style,
-    pub operator: Style,
-    pub keyword: Style,
-    pub comment: Style,
-    pub path: Style,
-}
+use crate::look::Look;
 
-fn conv(c: TuiColor) -> Color {
-    match c {
-        TuiColor::Rgb(r, g, b) => Color::Rgb(r, g, b),
-        TuiColor::Black => Color::Black,
-        TuiColor::Red | TuiColor::LightRed => Color::Red,
-        TuiColor::Green | TuiColor::LightGreen => Color::Green,
-        TuiColor::Yellow | TuiColor::LightYellow => Color::Yellow,
-        TuiColor::Blue | TuiColor::LightBlue => Color::Blue,
-        TuiColor::Magenta | TuiColor::LightMagenta => Color::Purple,
-        TuiColor::Cyan | TuiColor::LightCyan => Color::Cyan,
-        TuiColor::Gray | TuiColor::DarkGray => Color::DarkGray,
-        _ => Color::Default,
-    }
+/// Styles for each kind of shell token.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Colors {
+    /// A valid external command.
+    pub command: Style,
+    /// A shell built-in command.
+    pub builtin: Style,
+    /// An unknown or invalid command.
+    pub unknown: Style,
+    /// A recognized subcommand (e.g. `git commit`, `cargo test`).
+    pub subcommand: Style,
+    /// An option flag (`-v`, `--verbose`).
+    pub flag: Style,
+    /// A quoted string literal.
+    pub string: Style,
+    /// A shell variable (`$HOME`, `FOO=bar`).
+    pub var: Style,
+    /// A variable expanded inside a double-quoted string (`"$HOME"`).
+    pub var_in_string: Style,
+    /// Control and redirection operators (`|`, `&&`, `;`, `>`).
+    pub operator: Style,
+    /// Reserved shell keywords (`if`, `for`, `time`, `select`, `declare`, `local`).
+    pub keyword: Style,
+    /// Comments starting with `#`.
+    pub comment: Style,
+    /// Existing filesystem paths.
+    pub path: Style,
+    /// Unclosed quotes or syntax errors.
+    pub unclosed: Style,
 }
 
 impl Colors {
-    /// Colors from `theme`; all plain when `plain` is set.
+    /// Plain monochrome styles (no color escapes).
+    #[must_use]
+    pub fn plain() -> Self {
+        Self::from_look(&Look::plain(false))
+    }
+
+    /// Theme-aware styles derived from `look`.
+    #[must_use]
+    pub const fn from_look(look: &Look) -> Self {
+        Self {
+            command: look.command,
+            builtin: look.builtin,
+            unknown: look.invalid.bold(),
+            subcommand: look.sub,
+            flag: look.flag,
+            string: look.string,
+            var: look.var,
+            var_in_string: look.var_in_string,
+            operator: look.op,
+            keyword: look.keyword,
+            comment: look.comment,
+            path: look.path,
+            unclosed: look.unclosed,
+        }
+    }
+
+    /// Light/dark-aware syntax colors derived from `theme` via [`Look`].
+    #[must_use]
+    pub fn from_theme(theme: &Theme) -> Self {
+        Self::from_look(&Look::from_theme(theme, false))
+    }
+
+    /// Colors from `theme`; monochrome when `plain` or `theme.plain` is set.
+    #[must_use]
     pub fn new(theme: &Theme, plain: bool) -> Self {
         if plain || theme.plain {
-            return Self {
-                command: Style::new().bold(),
-                builtin: Style::new().bold(),
-                ..Self::default()
-            };
-        }
-        let fg = |c| Style::new().fg(conv(c));
-        Self {
-            command: fg(theme.success).bold(),
-            builtin: fg(theme.accent).bold(),
-            unknown: fg(theme.error).bold(),
-            flag: fg(theme.prompt_user),
-            string: Style::new().fg(Color::Yellow),
-            var: fg(theme.prompt_path),
-            operator: fg(theme.accent),
-            keyword: fg(theme.prompt_path).bold(),
-            comment: Style::new().fg(Color::DarkGray).italic(),
-            path: Style::new().underline(),
+            Self::plain()
+        } else {
+            Self::from_theme(theme)
         }
     }
 }
 
-/// Reserved words that start or end a compound command.
+/// Reserved words and declaration keywords recognized by the highlighter.
 pub const KEYWORDS: &[&str] = &[
     "if", "then", "elif", "else", "fi", "for", "in", "do", "done", "while", "until", "case",
-    "esac", "function", "!", "{", "}", "[[", "]]", "select", "time",
+    "esac", "function", "!", "{", "}", "[[", "]]", "select", "time", "declare", "local",
 ];
 
 /// Host names from `~/.ssh/config` (`Host` lines without wildcards) and
 /// `~/.ssh/known_hosts` (plain, unhashed entries).
+#[must_use]
 pub fn ssh_hosts(home: Option<&str>) -> Vec<String> {
     let Some(home) = home else {
         return Vec::new();
@@ -102,7 +122,47 @@ pub fn ssh_hosts(home: Option<&str>) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Whether `word` is a reserved word.
+/// Whether `word` is a reserved shell keyword.
+#[must_use]
 pub fn is_keyword(word: &str) -> bool {
     KEYWORDS.contains(&word)
+}
+
+#[cfg(test)]
+mod tests {
+    use nu_ansi_term::Color;
+
+    use super::*;
+
+    #[test]
+    fn theme_colors_adapt_to_light_dark_and_plain() -> anyhow::Result<()> {
+        let dark = Theme::builtin("tokyo-night")?;
+        let dc = Colors::from_look(&Look::from_theme_with_color(&dark, false, true));
+        assert_ne!(dc.string.foreground, Some(Color::Yellow));
+        assert_ne!(dc.comment.foreground, Some(Color::DarkGray));
+        assert!(dc.unclosed.is_underline && dc.unclosed.is_bold);
+        assert!(dc.subcommand.is_bold);
+        assert!(dc.var_in_string.is_bold);
+
+        let light = Theme::builtin("solarized-light")?;
+        let lc = Colors::from_look(&Look::from_theme_with_color(&light, false, true));
+        assert_ne!(lc.string.foreground, Some(Color::Yellow));
+        assert_ne!(lc.comment.foreground, Some(Color::DarkGray));
+        assert_ne!(dc.string, lc.string);
+
+        let plain = Colors::plain();
+        assert!(plain.command.is_bold && plain.command.foreground.is_none());
+        assert_eq!(Colors::new(&dark, true), plain);
+        let mono = Theme::mono()?;
+        assert_eq!(Colors::from_theme(&mono), plain);
+        Ok(())
+    }
+
+    #[test]
+    fn keywords_include_extended_shell_words() {
+        for kw in ["time", "select", "]]", "declare", "local", "if", "for"] {
+            assert!(is_keyword(kw), "missing keyword: {kw}");
+        }
+        assert!(!is_keyword("ls"));
+    }
 }

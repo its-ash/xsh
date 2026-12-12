@@ -13,6 +13,8 @@ pub struct Item {
     pub and_or: AndOr,
     /// Whether the entry ends with `&`.
     pub background: bool,
+    /// 1-based source line number where this item starts (for `$LINENO`).
+    pub line: usize,
 }
 
 /// Pipelines joined by `&&` and `||`.
@@ -38,6 +40,10 @@ pub enum Connector {
 pub struct Pipe {
     /// Whether the pipeline starts with `!`.
     pub negated: bool,
+    /// Whether the pipeline starts with `time`.
+    pub timed: bool,
+    /// Whether `time -p` (POSIX format) was requested.
+    pub posix_time: bool,
     /// Commands in pipeline order.
     pub commands: Vec<Command>,
 }
@@ -53,6 +59,15 @@ pub enum Command {
     Function(String, Arc<Command>),
 }
 
+/// One element of a compound array assignment `arr=(a [k]=v ...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrayItem {
+    /// Optional explicit key or index (`[key]=value`).
+    pub key: Option<Word>,
+    /// Element value before expansion.
+    pub value: Word,
+}
+
 /// A simple command.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Simple {
@@ -62,6 +77,9 @@ pub struct Simple {
     pub words: Vec<Word>,
     /// Redirections in source order.
     pub redirects: Vec<Redir>,
+    /// Compound array assignments passed as arguments to `declare`/`typeset`/`local`,
+    /// paired with their position in `words`.
+    pub decl_arrays: Vec<(usize, Assign)>,
 }
 
 impl Simple {
@@ -73,15 +91,19 @@ impl Simple {
     }
 }
 
-/// A `NAME=value` or `NAME+=value` assignment.
+/// A `NAME=value`, `NAME+=value`, `NAME[idx]=value`, or `NAME=(...)` assignment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assign {
     /// Variable name.
     pub name: String,
     /// Whether the value is appended (`+=`).
     pub append: bool,
-    /// Value before expansion.
+    /// Value before expansion (empty for compound array literals).
     pub value: Word,
+    /// Optional array subscript (`NAME[idx]=value`).
+    pub index: Option<Word>,
+    /// Optional compound array items (`NAME=(a b [k]=v)`).
+    pub array: Option<Vec<ArrayItem>>,
 }
 
 /// A compound command.
@@ -98,7 +120,7 @@ pub enum Compound {
         /// The `else` body.
         otherwise: Option<List>,
     },
-    /// `for name [in words]; do list; done`
+    /// `for name [in words]; do list; done` or `select name [in words]; do list; done`
     For {
         /// Loop variable.
         var: String,
@@ -106,6 +128,8 @@ pub enum Compound {
         items: Option<Vec<Word>>,
         /// Loop body.
         body: List,
+        /// Whether this is an interactive `select` menu loop rather than `for`.
+        select: bool,
     },
     /// `for ((init; cond; step)); do list; done`
     ArithFor {
@@ -305,6 +329,10 @@ pub struct Param {
     pub name: String,
     /// The operator.
     pub op: ParamOp,
+    /// Optional array subscript (`${arr[i]}`, `${arr[@]}`, `${arr[*]}`).
+    pub subscript: Option<Box<Word>>,
+    /// Whether `${!arr[@]}` / `${!arr[*]}` was used to expand array keys.
+    pub keys: bool,
 }
 
 /// Parameter expansion operator.

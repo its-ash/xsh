@@ -224,6 +224,33 @@ impl Layout {
         .clamp(MIN_RATIO, MAX_RATIO);
         true
     }
+
+    /// Swaps the positions of panes `a` and `b` in the layout tree.
+    ///
+    /// Returns `true` when both panes exist and were swapped.
+    pub fn swap(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        self.swap_unchecked(a, b);
+        true
+    }
+
+    fn swap_unchecked(&mut self, a: PaneId, b: PaneId) {
+        match self {
+            Self::Pane(p) => {
+                if *p == a {
+                    *p = b;
+                } else if *p == b {
+                    *p = a;
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.swap_unchecked(a, b);
+                second.swap_unchecked(a, b);
+            }
+        }
+    }
 }
 
 fn divide(area: Rect, axis: Axis, ratio: u16) -> (Rect, Rect) {
@@ -416,5 +443,14 @@ mod tests {
         assert_eq!(l.rects(Rect::new(0, 0, 100, 20))[0].1.width, 60);
         assert!(l.resize(PaneId(3), Dir::Up, 20));
         assert_eq!(l.rects(Rect::new(0, 0, 100, 20))[1].1.height, 6);
+    }
+
+    #[test]
+    fn swap_exchanges_two_panes() {
+        let mut l = three();
+        assert!(l.swap(PaneId(1), PaneId(3)));
+        assert_eq!(l.panes(), vec![PaneId(3), PaneId(2), PaneId(1)]);
+        assert!(!l.swap(PaneId(1), PaneId(1)));
+        assert!(!l.swap(PaneId(1), PaneId(99)));
     }
 }

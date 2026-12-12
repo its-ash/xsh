@@ -1,6 +1,8 @@
 //! SQLite history store with encrypted command and directory columns.
 
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::RngCore as _;
@@ -70,11 +72,52 @@ pub struct NewEntry {
     pub ts: Option<i64>,
 }
 
+/// Filter options for [`HistoryStore::search_filtered`] and
+/// [`HistoryStore::search_ranked`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HistoryFilter {
+    /// Restrict matches to entries recorded in this working directory.
+    pub cwd: Option<String>,
+    /// Only return entries whose recorded exit code was `0`.
+    pub only_success: bool,
+    /// Keep at most one (newest) entry per distinct command string.
+    pub deduplicate: bool,
+}
+
+/// A ranked history search match with score, frequency, and highlight indices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    /// Matched history entry.
+    pub entry: Entry,
+    /// Combined fuzzy + frecency score (higher is better).
+    pub score: f64,
+    /// Sorted Unicode character indices in `entry.command` that matched `query`.
+    pub positions: Vec<u32>,
+    /// Number of matching occurrences of `entry.command` in history.
+    pub frequency: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CacheMeta {
+    data_version: i64,
+    row_count: i64,
+    max_id: i64,
+    db_mtime: Option<SystemTime>,
+    wal_mtime: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone)]
+struct EntryCache {
+    meta: CacheMeta,
+    entries: Vec<Entry>,
+}
+
 /// Encrypted history database.
 ///
 /// Commands and directories are sealed with XChaCha20-Poly1305 before they
 /// reach SQLite, so neither the database nor its journal ever holds them in
-/// plaintext.
+/// plaintext. Decrypted entries are cached lazily in memory and invalidated
+/// automatically if another process modifies the database.
 ///
 /// ```
 /// use rushy_history::{HistoryStore, NewEntry, crypto::{Key, KeySource}};
@@ -89,7 +132,9 @@ pub struct NewEntry {
 pub struct HistoryStore {
     conn: Connection,
     cipher: Cipher,
+    db_path: PathBuf,
     last: Option<String>,
+    cache: RefCell<Option<EntryCache>>,
 }
 
 impl std::fmt::Debug for HistoryStore {
@@ -168,60 +213,40 @@ impl HistoryStore {
         if cipher.open(&check, AAD_CHECK).ok().as_deref() != Some(CHECK_PLAINTEXT) {
             return Err(Error::WrongKey);
         }
-        let mut store = Self {
+        let last = fetch_last_command(&conn, &cipher)?;
+        Ok(Self {
             conn,
             cipher,
-            last: None,
-        };
-        store.last = store.recent(1)?.pop().map(|e| e.command);
-        Ok(store)
+            db_path: path.to_path_buf(),
+            last,
+            cache: RefCell::new(None),
+        })
     }
 
-    /// Records a command unless recording is paused or it repeats the
-    /// previous command. Returns the new row id.
-    ///
-    /// # Errors
-    ///
-    /// Fails on database or encryption errors.
-    pub fn record(&mut self, entry: &NewEntry) -> Result<Option<i64>> {
-        let command = entry.command.trim();
-        if command.is_empty() || self.is_paused()? || self.last.as_deref() == Some(command) {
-            return Ok(None);
-        }
-        let id = self.insert(entry, command)?;
-        self.last = Some(command.to_owned());
-        Ok(Some(id))
-    }
-
-    fn insert(&self, entry: &NewEntry, command: &str) -> Result<i64> {
-        self.conn.execute(
-            "INSERT INTO history (ts, command, cwd, exit_code, duration_ms, host, session_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                entry.ts.unwrap_or_else(now_ms),
-                self.cipher.seal(command.as_bytes(), AAD_COMMAND)?,
-                self.cipher.seal(entry.cwd.as_bytes(), AAD_CWD)?,
-                entry.exit_code,
-                entry.duration_ms,
-                entry.host,
-                entry.session_id,
-            ],
+    fn read_meta(&self) -> Result<CacheMeta> {
+        let data_version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let (row_count, max_id): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM history",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(self.conn.last_insert_rowid())
+        Ok(CacheMeta {
+            data_version,
+            row_count,
+            max_id,
+            db_mtime: file_mtime(&self.db_path),
+            wal_mtime: file_mtime(&wal_path(&self.db_path)),
+        })
     }
 
-    /// The newest `limit` entries, oldest first.
-    ///
-    /// # Errors
-    ///
-    /// Fails on database or decryption errors.
-    pub fn recent(&self, limit: usize) -> Result<Vec<Entry>> {
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    fn load_all_from_db(&self) -> Result<Vec<Entry>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, ts, command, cwd, exit_code, duration_ms, host, session_id
-             FROM history ORDER BY id DESC LIMIT ?1",
+             FROM history ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map([limit], |r| {
+        let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
@@ -247,8 +272,122 @@ impl HistoryStore {
                 session_id,
             });
         }
-        out.reverse();
         Ok(out)
+    }
+
+    fn with_cached<R>(&self, f: impl FnOnce(&[Entry]) -> R) -> Result<R> {
+        let meta = self.read_meta()?;
+        let fresh = self.cache.borrow().as_ref().is_some_and(|c| c.meta == meta);
+        if !fresh {
+            let entries = self.load_all_from_db()?;
+            // Re-read metadata after loading so mtime/count reflect what we read.
+            let post_meta = self.read_meta()?;
+            *self.cache.borrow_mut() = Some(EntryCache {
+                meta: post_meta,
+                entries,
+            });
+        }
+        let guard = self.cache.borrow();
+        let slice = guard.as_ref().map_or(&[][..], |c| c.entries.as_slice());
+        Ok(f(slice))
+    }
+
+    /// Records a command unless recording is paused or it repeats the
+    /// previous command. Returns the new row id.
+    ///
+    /// # Errors
+    ///
+    /// Fails on database or encryption errors.
+    pub fn record(&mut self, entry: &NewEntry) -> Result<Option<i64>> {
+        self.record_with_options(entry, true)
+    }
+
+    /// Records a command unless recording is paused or (`ignore_dups` is set
+    /// and it repeats the previous command). Returns the new row id.
+    ///
+    /// # Errors
+    ///
+    /// Fails on database or encryption errors.
+    pub fn record_with_options(
+        &mut self,
+        entry: &NewEntry,
+        ignore_dups: bool,
+    ) -> Result<Option<i64>> {
+        let command = entry.command.trim();
+        if command.is_empty()
+            || self.is_paused()?
+            || (ignore_dups && self.last.as_deref() == Some(command))
+        {
+            return Ok(None);
+        }
+        let ts = entry.ts.unwrap_or_else(now_ms);
+        let id = self.insert_at(entry, command, ts)?;
+        self.last = Some(command.to_owned());
+        let post_meta = self.read_meta().ok();
+        let mut cache = self.cache.borrow_mut();
+        if let (Some(c), Some(pm)) = (cache.as_mut(), post_meta) {
+            if pm.data_version == c.meta.data_version
+                && pm.row_count == c.meta.row_count + 1
+                && pm.max_id == id
+            {
+                c.entries.push(Entry {
+                    id,
+                    ts,
+                    command: command.to_owned(),
+                    cwd: entry.cwd.clone(),
+                    exit_code: entry.exit_code,
+                    duration_ms: entry.duration_ms,
+                    host: entry.host.clone(),
+                    session_id: entry.session_id.clone(),
+                });
+                c.meta = pm;
+            } else {
+                *cache = None;
+            }
+        }
+        Ok(Some(id))
+    }
+
+    fn insert_at(&self, entry: &NewEntry, command: &str, ts: i64) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO history (ts, command, cwd, exit_code, duration_ms, host, session_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                ts,
+                self.cipher.seal(command.as_bytes(), AAD_COMMAND)?,
+                self.cipher.seal(entry.cwd.as_bytes(), AAD_CWD)?,
+                entry.exit_code,
+                entry.duration_ms,
+                entry.host,
+                entry.session_id,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The newest `limit` entries, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails on database or decryption errors.
+    pub fn recent(&self, limit: usize) -> Result<Vec<Entry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_cached(|entries| {
+            let start = entries.len().saturating_sub(limit);
+            entries.get(start..).unwrap_or_default().to_vec()
+        })
+    }
+
+    /// The newest `limit` entries with full metadata (`command`, `cwd`,
+    /// `exit_code`, `duration_ms`, `ts`, `host`, `session_id`), oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Fails on database or decryption errors.
+    pub fn recent_entries(&self, limit: usize) -> Result<Vec<Entry>> {
+        self.recent(limit)
     }
 
     /// All entries, oldest first.
@@ -257,7 +396,7 @@ impl HistoryStore {
     ///
     /// Fails on database or decryption errors.
     pub fn all(&self) -> Result<Vec<Entry>> {
-        self.recent(usize::MAX)
+        self.with_cached(<[Entry]>::to_vec)
     }
 
     /// Fuzzy search, best match first, one entry per distinct command
@@ -267,11 +406,13 @@ impl HistoryStore {
     ///
     /// Fails on database or decryption errors.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Entry>> {
-        let mut entries: Vec<Entry> = self.all()?;
-        entries.reverse();
-        let (keep, order) = {
-            let mut seen = std::collections::HashSet::new();
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_cached(|entries| {
+            let mut seen = HashSet::new();
             let keep: Vec<usize> = (0..entries.len())
+                .rev()
                 .filter(|&i| {
                     entries
                         .get(i)
@@ -283,14 +424,249 @@ impl HistoryStore {
                 .filter_map(|&i| entries.get(i).map(|e| e.command.as_str()))
                 .collect();
             let order = fuzzy::rank(query, &commands);
-            (keep, order)
+            order
+                .into_iter()
+                .take(limit)
+                .filter_map(|i| keep.get(i).and_then(|&j| entries.get(j).cloned()))
+                .collect()
+        })
+    }
+
+    /// Filtered fuzzy search with frecency weighting and highlight indices.
+    ///
+    /// # Errors
+    ///
+    /// Fails on database or decryption errors.
+    pub fn search_filtered(
+        &self,
+        query: &str,
+        filter: &HistoryFilter,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_ranked(query, None, filter, limit)
+    }
+
+    /// Like [`HistoryStore::search_filtered`], also boosting entries recorded in
+    /// `prefer_cwd` (or its subdirectories) without hiding entries from other
+    /// directories.
+    ///
+    /// # Errors
+    ///
+    /// Fails on database or decryption errors.
+    pub fn search_ranked(
+        &self,
+        query: &str,
+        prefer_cwd: Option<&str>,
+        filter: &HistoryFilter,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let now = now_ms();
+        let req_cwd = filter.cwd.as_deref().map(normalize_dir);
+        let boost_cwd = prefer_cwd.map(normalize_dir);
+        self.with_cached(|entries| {
+            let mut cmd_stats: HashMap<&str, (f64, usize)> = HashMap::new();
+            let mut candidates: Vec<&Entry> = Vec::new();
+            let mut seen: HashSet<&str> = HashSet::new();
+
+            // Iterate newest-first so deduplication keeps the latest entry.
+            for e in entries.iter().rev() {
+                if filter.only_success && e.exit_code != Some(0) {
+                    continue;
+                }
+                if let Some(target) = req_cwd
+                    && normalize_dir(&e.cwd) != target
+                {
+                    continue;
+                }
+                let stat = cmd_stats.entry(e.command.as_str()).or_insert((0.0, 0));
+                stat.0 += recency_weight(e.ts, now);
+                stat.1 += 1;
+                if !filter.deduplicate || seen.insert(e.command.as_str()) {
+                    candidates.push(e);
+                }
+            }
+
+            let mut hits: Vec<SearchHit> = if query.trim().is_empty() {
+                candidates
+                    .into_iter()
+                    .map(|e| {
+                        let (cmd_frec, freq) = cmd_stats
+                            .get(e.command.as_str())
+                            .copied()
+                            .unwrap_or((0.0, 1));
+                        let base = if filter.deduplicate {
+                            cmd_frec
+                        } else {
+                            recency_weight(e.ts, now)
+                        };
+                        let mult = cwd_boost(&e.cwd, boost_cwd);
+                        SearchHit {
+                            entry: e.clone(),
+                            score: base * mult,
+                            positions: Vec::new(),
+                            frequency: freq,
+                        }
+                    })
+                    .collect()
+            } else {
+                let commands: Vec<&str> = candidates.iter().map(|e| e.command.as_str()).collect();
+                fuzzy::rank_with_indices(query, &commands)
+                    .into_iter()
+                    .filter_map(|m| {
+                        let e = *candidates.get(m.index)?;
+                        let (cmd_frec, freq) = cmd_stats
+                            .get(e.command.as_str())
+                            .copied()
+                            .unwrap_or((0.0, 1));
+                        let base = if filter.deduplicate {
+                            cmd_frec
+                        } else {
+                            recency_weight(e.ts, now)
+                        };
+                        let mult = cwd_boost(&e.cwd, boost_cwd);
+                        let score = f64::from(m.score) * (1.0 + base.ln_1p() * 0.25) * mult;
+                        Some(SearchHit {
+                            entry: e.clone(),
+                            score,
+                            positions: m.positions,
+                            frequency: freq,
+                        })
+                    })
+                    .collect()
+            };
+
+            hits.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| b.entry.id.cmp(&a.entry.id))
+            });
+            hits.truncate(limit);
+            hits
+        })
+    }
+
+    /// Computes frecency-ranked directories from recorded `cwd` and `ts`
+    /// entries, optionally filtered and ranked by `query` (for a built-in `z`
+    /// directory jumper).
+    ///
+    /// # Errors
+    ///
+    /// Fails on database or decryption errors.
+    pub fn top_dirs(&self, query: &str, limit: usize) -> Result<Vec<(String, f64)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let now = now_ms();
+        self.with_cached(|entries| {
+            let mut totals: HashMap<&str, f64> = HashMap::new();
+            for e in entries {
+                let dir = e.cwd.trim();
+                if dir.is_empty() {
+                    continue;
+                }
+                let dir = normalize_dir(dir);
+                *totals.entry(dir).or_insert(0.0) += recency_weight(e.ts, now);
+            }
+            let mut ranked: Vec<(String, f64)> = if query.trim().is_empty() {
+                totals
+                    .into_iter()
+                    .map(|(dir, score)| (dir.to_owned(), score))
+                    .collect()
+            } else {
+                let dirs: Vec<(&str, f64)> = totals.into_iter().collect();
+                let paths: Vec<&str> = dirs.iter().map(|&(d, _)| d).collect();
+                fuzzy::rank_with_indices(query, &paths)
+                    .into_iter()
+                    .filter_map(|m| {
+                        let &(dir, frecency) = dirs.get(m.index)?;
+                        let score = f64::from(m.score) * (1.0 + frecency.ln_1p() * 0.35);
+                        Some((dir.to_owned(), score))
+                    })
+                    .collect()
+            };
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked.truncate(limit);
+            ranked
+        })
+    }
+
+    /// Deletes a single entry by row `id`. Returns `true` if a row was removed.
+    ///
+    /// # Errors
+    ///
+    /// Fails on database or decryption errors.
+    pub fn delete_entry(&mut self, id: i64) -> Result<bool> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM history WHERE id = ?1", [id])?;
+        if deleted == 0 {
+            return Ok(false);
+        }
+        let post_meta = self.read_meta().ok();
+        let mut cache = self.cache.borrow_mut();
+        let mut last_from_cache = None;
+        if let (Some(c), Some(pm)) = (cache.as_mut(), post_meta) {
+            if pm.data_version == c.meta.data_version
+                && pm.row_count + i64::try_from(deleted).unwrap_or(0) == c.meta.row_count
+            {
+                c.entries.retain(|e| e.id != id);
+                c.meta = pm;
+                last_from_cache = Some(c.entries.last().map(|e| e.command.clone()));
+            } else {
+                *cache = None;
+            }
+        }
+        drop(cache);
+        self.last = match last_from_cache {
+            Some(v) => v,
+            None => fetch_last_command(&self.conn, &self.cipher)?,
         };
-        let mut slots: Vec<Option<Entry>> = entries.into_iter().map(Some).collect();
-        Ok(order
-            .into_iter()
-            .take(limit)
-            .filter_map(|i| keep.get(i).and_then(|&j| slots.get_mut(j)?.take()))
-            .collect())
+        Ok(true)
+    }
+
+    /// Deletes the oldest entries so at most `max_entries` remain. Returns the
+    /// number of deleted rows.
+    ///
+    /// # Errors
+    ///
+    /// Fails on database or decryption errors.
+    pub fn prune_older_than(&mut self, max_entries: usize) -> Result<usize> {
+        let deleted = if max_entries == 0 {
+            self.conn.execute("DELETE FROM history", [])?
+        } else {
+            let keep = i64::try_from(max_entries).unwrap_or(i64::MAX);
+            self.conn.execute(
+                "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?1)",
+                [keep],
+            )?
+        };
+        if deleted == 0 {
+            return Ok(0);
+        }
+        let post_meta = self.read_meta().ok();
+        let mut cache = self.cache.borrow_mut();
+        let mut last_from_cache = None;
+        if let (Some(c), Some(pm)) = (cache.as_mut(), post_meta) {
+            if pm.data_version == c.meta.data_version
+                && pm.row_count + i64::try_from(deleted).unwrap_or(0) == c.meta.row_count
+            {
+                let drop_n = c.entries.len().saturating_sub(max_entries);
+                c.entries.drain(..drop_n);
+                c.meta = pm;
+                last_from_cache = Some(c.entries.last().map(|e| e.command.clone()));
+            } else {
+                *cache = None;
+            }
+        }
+        drop(cache);
+        self.last = match last_from_cache {
+            Some(v) => v,
+            None => fetch_last_command(&self.conn, &self.cipher)?,
+        };
+        Ok(deleted)
     }
 
     /// Writes all entries as a JSON array.
@@ -312,7 +688,7 @@ impl HistoryStore {
     pub fn import_json(&mut self, input: impl std::io::Read) -> Result<usize> {
         let entries: Vec<Entry> = serde_json::from_reader(input)?;
         let tx = self.conn.unchecked_transaction()?;
-        let mut added = 0;
+        let mut inserted = Vec::with_capacity(entries.len());
         for e in &entries {
             let command = e.command.trim();
             if command.is_empty() {
@@ -327,11 +703,37 @@ impl HistoryStore {
                 session_id: e.session_id.clone(),
                 ts: Some(e.ts),
             };
-            self.insert(&new, command)?;
-            added += 1;
+            let id = self.insert_at(&new, command, e.ts)?;
+            inserted.push(Entry {
+                id,
+                ts: e.ts,
+                command: command.to_owned(),
+                cwd: e.cwd.clone(),
+                exit_code: e.exit_code,
+                duration_ms: e.duration_ms,
+                host: e.host.clone(),
+                session_id: e.session_id.clone(),
+            });
         }
         tx.commit()?;
-        self.last = self.recent(1)?.pop().map(|e| e.command);
+        let added = inserted.len();
+        if let Some(last) = inserted.last() {
+            self.last = Some(last.command.clone());
+        } else {
+            self.last = fetch_last_command(&self.conn, &self.cipher)?;
+        }
+        let post_meta = self.read_meta().ok();
+        let mut cache = self.cache.borrow_mut();
+        if let (Some(c), Some(pm)) = (cache.as_mut(), post_meta) {
+            if pm.data_version == c.meta.data_version
+                && pm.row_count == c.meta.row_count + i64::try_from(added).unwrap_or(0)
+            {
+                c.entries.extend(inserted);
+                c.meta = pm;
+            } else {
+                *cache = None;
+            }
+        }
         Ok(added)
     }
 
@@ -344,6 +746,12 @@ impl HistoryStore {
         self.conn.execute("DELETE FROM history", [])?;
         self.conn.execute_batch("VACUUM")?;
         self.last = None;
+        let post_meta = self.read_meta().ok();
+        let mut cache = self.cache.borrow_mut();
+        *cache = post_meta.map(|meta| EntryCache {
+            meta,
+            entries: Vec::new(),
+        });
         Ok(())
     }
 
@@ -375,6 +783,67 @@ impl HistoryStore {
     pub fn is_paused(&self) -> Result<bool> {
         Ok(meta(&self.conn, "paused")?.is_some())
     }
+}
+
+fn fetch_last_command(conn: &Connection, cipher: &Cipher) -> Result<Option<String>> {
+    let raw: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT command FROM history ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|bytes| cipher.open_string(&bytes, AAD_COMMAND))
+        .transpose()
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn wal_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn normalize_dir(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn cwd_boost(entry_cwd: &str, prefer_cwd: Option<&str>) -> f64 {
+    let Some(pref) = prefer_cwd else {
+        return 1.0;
+    };
+    let norm = normalize_dir(entry_cwd);
+    if norm == pref {
+        1.5
+    } else if pref == "/" && norm.starts_with('/')
+        || norm
+            .strip_prefix(pref)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        1.2
+    } else {
+        1.0
+    }
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "millisecond age precision is sufficient for frecency decay"
+)]
+fn recency_weight(ts: i64, now: i64) -> f64 {
+    let age_secs = now.saturating_sub(ts).max(0) as f64 / 1_000.0;
+    let age_hours = age_secs / 3_600.0;
+    let decay = (-age_hours * std::f64::consts::LN_2 / 168.0).exp();
+    let recent_bonus = 1.0 / (1.0 + age_hours / 4.0);
+    decay + recent_bonus
 }
 
 fn meta(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>> {

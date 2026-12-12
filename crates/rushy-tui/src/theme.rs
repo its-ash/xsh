@@ -245,6 +245,16 @@ impl Theme {
         self.style(self.foreground)
     }
 
+    /// Muted / secondary text style (dimmed dark gray, or dim default when plain).
+    #[must_use]
+    pub fn muted(&self) -> Style {
+        if self.plain {
+            Style::default().add_modifier(Modifier::DIM)
+        } else {
+            self.style(Color::DarkGray).add_modifier(Modifier::DIM)
+        }
+    }
+
     /// Focus style: accent color, or reverse video when plain.
     #[must_use]
     pub fn focus(&self) -> Style {

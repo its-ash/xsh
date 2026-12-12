@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 
 const MAX_FILE_SIZE: usize = 1024 * 1024;
 
+use crate::activate::CompiledDetect;
 use crate::init::{InitFile, parse_init};
 use crate::manifest::{Manifest, valid_name};
 use crate::registry::{Download, EXTRA_FILES};
 use crate::{Error, Result};
 
 /// An installed bundle.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Installed {
     /// Parsed `bundle.toml`.
     pub manifest: Manifest,
@@ -19,9 +20,30 @@ pub struct Installed {
     pub init: InitFile,
     /// Bundle directory.
     pub dir: PathBuf,
+    pub(crate) detectors: Vec<CompiledDetect>,
 }
 
+impl PartialEq for Installed {
+    fn eq(&self, other: &Self) -> bool {
+        self.manifest == other.manifest && self.init == other.init && self.dir == other.dir
+    }
+}
+
+impl Eq for Installed {}
+
 impl Installed {
+    /// Builds an installed bundle handle with precompiled detection rules.
+    #[must_use]
+    pub fn new(manifest: Manifest, init: InitFile, dir: PathBuf) -> Self {
+        let detectors = CompiledDetect::compile_all(&manifest.bundle.detect);
+        Self {
+            manifest,
+            init,
+            dir,
+            detectors,
+        }
+    }
+
     /// Bundle name.
     #[must_use]
     pub fn name(&self) -> &str {
@@ -61,11 +83,7 @@ impl BundleStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => InitFile::default(),
             Err(e) => return Err(e.into()),
         };
-        Ok(Installed {
-            manifest,
-            init,
-            dir: dir.to_path_buf(),
-        })
+        Ok(Installed::new(manifest, init, dir.to_path_buf()))
     }
 
     /// All installed bundles sorted by name, plus errors for broken ones.
@@ -154,11 +172,7 @@ impl BundleStore {
             Err(e) => return Err(e),
         }
         let tmp_path = tmp_dir.keep();
-        let _ = std::fs::remove_dir_all(&dest);
-        if let Err(e) = std::fs::rename(&tmp_path, &dest) {
-            let _ = std::fs::remove_dir_all(&tmp_path);
-            return Err(e.into());
-        }
+        swap_dir(&self.dir, name, &tmp_path, &dest)?;
         Self::load_dir(&dest)
     }
 
@@ -212,6 +226,36 @@ impl BundleStore {
     }
 }
 
+fn swap_dir(parent: &Path, name: &str, tmp_path: &Path, dest: &Path) -> Result<()> {
+    let backup = if std::fs::symlink_metadata(dest).is_ok() {
+        let bak_dir = tempfile::Builder::new()
+            .prefix(&format!(".{name}."))
+            .suffix(".bak")
+            .tempdir_in(parent)?;
+        let bak_path = bak_dir.keep();
+        let _ = std::fs::remove_dir(&bak_path);
+        if let Err(e) = std::fs::rename(dest, &bak_path) {
+            let _ = std::fs::remove_dir_all(&bak_path);
+            let _ = std::fs::remove_dir_all(tmp_path);
+            return Err(e.into());
+        }
+        Some(bak_path)
+    } else {
+        None
+    };
+    if let Err(e) = std::fs::rename(tmp_path, dest) {
+        let _ = std::fs::remove_dir_all(tmp_path);
+        if let Some(bak_path) = backup {
+            let _ = std::fs::rename(&bak_path, dest);
+        }
+        return Err(e.into());
+    }
+    if let Some(bak_path) = backup {
+        let _ = std::fs::remove_dir_all(&bak_path);
+    }
+    Ok(())
+}
+
 fn read_regular_file(path: &Path, bundle: &str) -> Result<Option<Vec<u8>>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -247,5 +291,26 @@ fn read_regular_file(path: &Path, bundle: &str) -> Result<Option<Vec<u8>>> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_dir_restores_backup_if_rename_fails() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dest = tmp.path().join("demo");
+        std::fs::create_dir_all(&dest)?;
+        std::fs::write(dest.join("marker.txt"), "original")?;
+
+        let missing_tmp = tmp.path().join(".demo.missing.tmp");
+        assert!(swap_dir(tmp.path(), "demo", &missing_tmp, &dest).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("marker.txt"))?,
+            "original"
+        );
+        Ok(())
     }
 }

@@ -86,12 +86,24 @@ enum Updater {
         i=0
         while kill -0 "$1" 2>/dev/null; do
             i=$((i + 1))
-            [ "$i" -ge 150 ] && exit 1
+            if [ "$i" -ge 150 ]; then
+                rm -rf "$2"
+                rmdir "$(dirname "$2")" 2>/dev/null || true
+                exit 1
+            fi
             sleep 0.2
         done
         old="$3.old.$$"
         if mv "$3" "$old"; then
-            if mv "$2" "$3"; then rm -rf "$old"; else mv "$old" "$3"; fi
+            if mv "$2" "$3"; then
+                rm -rf "$old"
+                rmdir "$(dirname "$2")" 2>/dev/null || true
+            else
+                mv "$old" "$3"
+                rm -rf "$2"
+            fi
+        else
+            rm -rf "$2"
         fi
         open "$3"
         """

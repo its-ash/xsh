@@ -1,6 +1,7 @@
-//! Interactive futuristic terminal HUD widgets for agent mode:
+//! Interactive terminal HUD widgets for agent and suggest modes:
 //! inline mode picker (`Ask agent` vs `Agent auto`), live animated thinking
-//! spinner, single-line step approval bar, and secure `sudo` elevation prompt.
+//! spinner with synchronized output, single-line approval / confirmation bars,
+//! and secure `sudo` elevation prompt.
 
 use std::collections::BTreeMap;
 use std::io::{IsTerminal as _, Write as _};
@@ -16,6 +17,7 @@ use tokio::io::AsyncWriteExt as _;
 use zeroize::Zeroizing;
 
 use crate::pretty::Pal;
+use crate::term::{SYNC_END, SYNC_START};
 
 /// What the user picked in the `ai <prompt>` mode selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +43,19 @@ pub enum StepAction {
     AutoRest,
     /// Abort the agent run.
     Abort,
+}
+
+/// What the user chose in the `ai suggest` / `ai fix` confirmation pill bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuggestAction {
+    /// Place the command into the prompt buffer for editing.
+    Insert,
+    /// Run the command immediately.
+    Run,
+    /// Cancel without running or inserting.
+    Cancel,
+    /// Interrupted with Ctrl-C.
+    Interrupted,
 }
 
 /// Outcome of a `sudo` credential prompt inside agent mode.
@@ -89,6 +104,77 @@ impl Drop for StopFlag {
     }
 }
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            match it.peek().copied() {
+                Some('[') => {
+                    it.next();
+                    for n in it.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    it.next();
+                    while let Some(n) = it.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' && it.peek() == Some(&'\\') {
+                            it.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    it.next();
+                }
+                None => {}
+            }
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn vis_width(s: &str) -> usize {
+    ratatui::text::Span::raw(strip_ansi(s)).width()
+}
+
+fn truncate_display(s: &str, max: usize, ascii: bool) -> String {
+    if vis_width(s) <= max {
+        return s.to_owned();
+    }
+    let ellipsis = if ascii { "..." } else { "…" };
+    let ew = if ascii { 3 } else { 1 };
+    if max <= ew {
+        return s.chars().take(max).collect();
+    }
+    let mut out = String::new();
+    let mut w = 0usize;
+    for ch in s.chars() {
+        let mut buf = [0u8; 4];
+        let cw = ratatui::text::Span::raw(&*ch.encode_utf8(&mut buf)).width();
+        if w + cw + ew > max {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push_str(ellipsis);
+    out
+}
+
+fn visual_rows_for(widths: &[usize], cols: usize) -> usize {
+    let cols = cols.max(1);
+    widths.iter().map(|&w| w.max(1).div_ceil(cols)).sum()
+}
+
 fn read_cooked() -> String {
     let mut s = String::new();
     let _ = std::io::stdin().read_line(&mut s);
@@ -115,12 +201,24 @@ fn parse_action_reply(reply: &str) -> StepAction {
     }
 }
 
+/// Maps a non-TTY text reply for suggestion confirmation.
+fn parse_suggest_reply(reply: &str, allow_insert: bool) -> SuggestAction {
+    match reply.trim().to_ascii_lowercase().as_str() {
+        "\x03" => SuggestAction::Interrupted,
+        "r" | "run" | "y" | "yes" => SuggestAction::Run,
+        "" | "i" | "insert" if allow_insert => SuggestAction::Insert,
+        _ => SuggestAction::Cancel,
+    }
+}
+
 fn write_raw_frame(frame: &str) {
     let mut err = std::io::stderr();
+    let _ = err.write_all(SYNC_START.as_bytes());
     for line in frame.lines() {
         let _ = err.write_all(line.as_bytes());
         let _ = err.write_all(b"\r\n");
     }
+    let _ = err.write_all(SYNC_END.as_bytes());
     let _ = err.flush();
 }
 
@@ -129,7 +227,7 @@ fn clear_raw_lines(rows: usize) {
         return;
     }
     let mut err = std::io::stderr();
-    let _ = write!(err, "\x1b[{rows}A\r\x1b[J");
+    let _ = write!(err, "{SYNC_START}\x1b[{rows}A\r\x1b[J{SYNC_END}");
     let _ = err.flush();
 }
 
@@ -137,8 +235,14 @@ fn pick_mode_raw(pal: &Pal, prompt: &str, stop: &AtomicBool) -> AgentChoice {
     let Some(_raw) = RawGuard::enter() else {
         return pick_mode_cooked(pal, prompt);
     };
+    let mut pal = pal.clone();
+    let mut term_cols = ratatui::crossterm::terminal::size()
+        .map_or(pal.width + 2, |(c, _)| usize::from(c))
+        .max(1);
     let mut selected = 0usize;
-    let (frame, mut rows) = pal.mode_picker_frame(prompt, selected);
+    let (frame, _) = pal.mode_picker_frame(prompt, selected);
+    let mut line_widths: Vec<usize> = frame.lines().map(vis_width).collect();
+    let mut rows = visual_rows_for(&line_widths, term_cols);
     write_raw_frame(&frame);
     let choice = loop {
         if stop.load(Ordering::SeqCst) {
@@ -149,8 +253,24 @@ fn pick_mode_raw(pal: &Pal, prompt: &str, stop: &AtomicBool) -> AgentChoice {
             Ok(false) => continue,
             Err(_) => break AgentChoice::Cancel,
         }
-        let Ok(Event::Key(k)) = event::read() else {
-            continue;
+        let Ok(ev) = event::read() else {
+            break AgentChoice::Cancel;
+        };
+        let k = match ev {
+            Event::Resize(new_cols, _) => {
+                let new_cols = usize::from(new_cols).max(1);
+                let reflowed_rows = visual_rows_for(&line_widths, new_cols);
+                clear_raw_lines(reflowed_rows);
+                term_cols = new_cols;
+                pal.width = new_cols.saturating_sub(2).clamp(20, 100);
+                let (next_frame, _) = pal.mode_picker_frame(prompt, selected);
+                line_widths = next_frame.lines().map(vis_width).collect();
+                rows = visual_rows_for(&line_widths, term_cols);
+                write_raw_frame(&next_frame);
+                continue;
+            }
+            Event::Key(k) => k,
+            _ => continue,
         };
         if k.kind != KeyEventKind::Press {
             continue;
@@ -181,8 +301,9 @@ fn pick_mode_raw(pal: &Pal, prompt: &str, stop: &AtomicBool) -> AgentChoice {
         }
         if selected != prev {
             clear_raw_lines(rows);
-            let (next_frame, next_rows) = pal.mode_picker_frame(prompt, selected);
-            rows = next_rows;
+            let (next_frame, _) = pal.mode_picker_frame(prompt, selected);
+            line_widths = next_frame.lines().map(vis_width).collect();
+            rows = visual_rows_for(&line_widths, term_cols);
             write_raw_frame(&next_frame);
         }
     };
@@ -220,13 +341,18 @@ fn action_bar_raw(pal: &Pal, stop: &AtomicBool) -> StepAction {
     let Some(_raw) = RawGuard::enter() else {
         return action_bar_cooked();
     };
+    let mut pal = pal.clone();
     let mut selected = 0usize;
-    let draw = |sel: usize| {
+    let draw = |p: &Pal, sel: usize| {
         let mut err = std::io::stderr();
-        let _ = write!(err, "\r\x1b[2K{}", pal.action_bar_line(sel));
+        let _ = write!(
+            err,
+            "{SYNC_START}\r\x1b[2K{}{SYNC_END}",
+            p.action_bar_line(sel)
+        );
         let _ = err.flush();
     };
-    draw(selected);
+    draw(&pal, selected);
     let action = loop {
         if stop.load(Ordering::SeqCst) {
             break StepAction::Abort;
@@ -236,8 +362,15 @@ fn action_bar_raw(pal: &Pal, stop: &AtomicBool) -> StepAction {
             Ok(false) => continue,
             Err(_) => break StepAction::Skip,
         }
-        let Ok(Event::Key(k)) = event::read() else {
-            continue;
+        let k = match event::read() {
+            Ok(Event::Resize(cols, _)) => {
+                pal.width = usize::from(cols).saturating_sub(2).clamp(20, 100);
+                draw(&pal, selected);
+                continue;
+            }
+            Ok(Event::Key(k)) => k,
+            Ok(_) => continue,
+            Err(_) => break StepAction::Skip,
         };
         if k.kind != KeyEventKind::Press {
             continue;
@@ -268,11 +401,11 @@ fn action_bar_raw(pal: &Pal, stop: &AtomicBool) -> StepAction {
             _ => {}
         }
         if selected != prev {
-            draw(selected);
+            draw(&pal, selected);
         }
     };
     let mut err = std::io::stderr();
-    let _ = err.write_all(b"\r\x1b[2K");
+    let _ = write!(err, "{SYNC_START}\r\x1b[2K{SYNC_END}");
     let _ = err.flush();
     action
 }
@@ -300,6 +433,116 @@ pub async fn ask_step_action(pal: &Pal) -> StepAction {
     .unwrap_or(StepAction::Skip)
 }
 
+// ---------------------------------------------------------------- suggest bar
+
+fn confirm_suggest_cooked(allow_insert: bool) -> SuggestAction {
+    if allow_insert {
+        eprint!("[i]nsert in prompt (default), [r]un now, [c]ancel? ");
+    } else {
+        eprint!("[r]un now, [c]ancel (default)? ");
+    }
+    let _ = std::io::stderr().flush();
+    parse_suggest_reply(&read_cooked(), allow_insert)
+}
+
+fn confirm_suggest_raw_with_stop(
+    pal: &Pal,
+    allow_insert: bool,
+    stop: &AtomicBool,
+) -> SuggestAction {
+    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+        return confirm_suggest_cooked(allow_insert);
+    }
+    let Some(_raw) = RawGuard::enter() else {
+        return confirm_suggest_cooked(allow_insert);
+    };
+    let mut pal = pal.clone();
+    let count = if allow_insert { 3usize } else { 2usize };
+    let mut selected = usize::from(!allow_insert);
+    let draw = |p: &Pal, sel: usize| {
+        let mut err = std::io::stderr();
+        let _ = write!(
+            err,
+            "{SYNC_START}\r\x1b[2K{}{SYNC_END}",
+            p.confirm_bar_line(allow_insert, sel)
+        );
+        let _ = err.flush();
+    };
+    draw(&pal, selected);
+    let action = loop {
+        if stop.load(Ordering::SeqCst) {
+            break SuggestAction::Interrupted;
+        }
+        match event::poll(Duration::from_millis(80)) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => break SuggestAction::Cancel,
+        }
+        let k = match event::read() {
+            Ok(Event::Resize(cols, _)) => {
+                pal.width = usize::from(cols).saturating_sub(2).clamp(20, 100);
+                draw(&pal, selected);
+                continue;
+            }
+            Ok(Event::Key(k)) => k,
+            Ok(_) => continue,
+            Err(_) => break SuggestAction::Cancel,
+        };
+        if k.kind != KeyEventKind::Press {
+            continue;
+        }
+        let prev = selected;
+        match k.code {
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                break SuggestAction::Interrupted;
+            }
+            KeyCode::Char('i' | 'I') if allow_insert => break SuggestAction::Insert,
+            KeyCode::Char('r' | 'R' | 'y' | 'Y') => break SuggestAction::Run,
+            KeyCode::Esc | KeyCode::Char('c' | 'C' | 'q' | 'Q' | 'n' | 'N') => {
+                break SuggestAction::Cancel;
+            }
+            KeyCode::Left | KeyCode::Char('h' | 'H') | KeyCode::BackTab => {
+                selected = (selected + count - 1) % count;
+            }
+            KeyCode::Right | KeyCode::Char('l' | 'L') | KeyCode::Tab => {
+                selected = (selected + 1) % count;
+            }
+            KeyCode::Enter => {
+                break if allow_insert {
+                    match selected {
+                        0 => SuggestAction::Insert,
+                        1 => SuggestAction::Run,
+                        _ => SuggestAction::Cancel,
+                    }
+                } else if selected == 0 {
+                    SuggestAction::Run
+                } else {
+                    SuggestAction::Cancel
+                };
+            }
+            _ => {}
+        }
+        if selected != prev {
+            draw(&pal, selected);
+        }
+    };
+    let mut err = std::io::stderr();
+    let _ = write!(err, "{SYNC_START}\r\x1b[2K{SYNC_END}");
+    let _ = err.flush();
+    action
+}
+
+/// Async interactive pill-bar confirmation picker for `ai suggest` / `ai fix`
+/// that exits cleanly if dropped.
+pub async fn ask_suggest_action(pal: &Pal, allow_insert: bool) -> SuggestAction {
+    let pal = pal.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let _guard = StopFlag(Arc::clone(&stop));
+    tokio::task::spawn_blocking(move || confirm_suggest_raw_with_stop(&pal, allow_insert, &stop))
+        .await
+        .unwrap_or(SuggestAction::Cancel)
+}
+
 // ---------------------------------------------------------------- spinner
 
 const BRAILLE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -314,24 +557,81 @@ const PULSE: &[&str] = &[
     "▱▱▱▱",
 ];
 
-fn spinner_line(pal: &Pal, label: &str, tick: usize, elapsed: Duration) -> String {
+fn spinner_line_fit(
+    pal: &Pal,
+    label: &str,
+    tick: usize,
+    elapsed: Duration,
+    max_cols: usize,
+) -> String {
+    let max_cols = max_cols.max(12);
     let spin = BRAILLE[tick % BRAILLE.len()];
     let bar = PULSE[(tick / 2) % PULSE.len()];
     let secs = format!("{:.1}s", elapsed.as_secs_f64());
-    format!(
-        "{}  {} {}  {}  {}  {}",
-        pal.rail(),
-        pal.accent_bold(spin),
-        pal.cyber(bar),
-        pal.dim(label),
-        pal.cyber(&secs),
-        pal.dim("(Ctrl-C to stop)"),
-    )
+    let hint = "(Ctrl-C to stop)";
+    let clean_label = strip_ansi(label);
+    let rail_w = 1usize;
+    let secs_w = secs.len();
+    let label_w = vis_width(&clean_label);
+
+    // Full layout: `{rail}  {spin} {bar}  {label}  {secs}  (Ctrl-C to stop)`
+    let full_w = rail_w + 2 + 1 + 1 + 4 + 2 + label_w + 2 + secs_w + 2 + hint.len();
+    if full_w <= max_cols {
+        return format!(
+            "{}  {} {}  {}  {}  {}",
+            pal.rail(),
+            pal.accent_bold(spin),
+            pal.cyber(bar),
+            pal.dim(&clean_label),
+            pal.cyber(&secs),
+            pal.dim(hint),
+        );
+    }
+
+    // Medium layout (drop Ctrl-C hint): `{rail}  {spin} {bar}  {label}  {secs}`
+    let fixed_with_bar = rail_w + 2 + 1 + 1 + 4 + 2 + 2 + secs_w;
+    if max_cols >= fixed_with_bar + 4 {
+        let room = max_cols - fixed_with_bar;
+        let fit = truncate_display(&clean_label, room, pal.is_ascii());
+        return format!(
+            "{}  {} {}  {}  {}",
+            pal.rail(),
+            pal.accent_bold(spin),
+            pal.cyber(bar),
+            pal.dim(&fit),
+            pal.cyber(&secs),
+        );
+    }
+
+    // Narrow layout (drop pulse bar): `{rail}  {spin}  {label}  {secs}`
+    let fixed_no_bar = rail_w + 2 + 1 + 2 + 2 + secs_w;
+    if max_cols >= fixed_no_bar + 4 {
+        let room = max_cols - fixed_no_bar;
+        let fit = truncate_display(&clean_label, room, pal.is_ascii());
+        return format!(
+            "{}  {}  {}  {}",
+            pal.rail(),
+            pal.accent_bold(spin),
+            pal.dim(&fit),
+            pal.cyber(&secs),
+        );
+    }
+
+    // Ultra-narrow fallback: `{rail} {spin} {secs}` clamped to `max_cols`.
+    let compact = format!("{spin} {secs}");
+    let fit = truncate_display(&compact, max_cols.saturating_sub(2).max(4), pal.is_ascii());
+    format!("{} {}", pal.rail(), pal.accent_bold(&fit))
+}
+
+#[cfg(test)]
+fn spinner_line(pal: &Pal, label: &str, tick: usize, elapsed: Duration) -> String {
+    spinner_line_fit(pal, label, tick, elapsed, pal.width)
 }
 
 /// Live animated thinking indicator that clears cleanly without interleaving.
 pub struct Spinner {
     active: Arc<Mutex<bool>>,
+    label: Arc<Mutex<String>>,
     task: Option<tokio::task::JoinHandle<()>>,
     animated: bool,
 }
@@ -341,28 +641,30 @@ impl Spinner {
     /// in screen-reader / non-TTY mode.
     #[must_use]
     pub fn start(pal: &Pal, label: &str) -> Self {
+        let shared_label = Arc::new(Mutex::new(label.to_owned()));
         let tty = std::io::stderr().is_terminal();
         if !tty || pal.is_ascii() {
             eprintln!("{}  {}", pal.rail(), pal.dim(label));
             return Self {
                 active: Arc::new(Mutex::new(false)),
+                label: shared_label,
                 task: None,
                 animated: false,
             };
         }
         let active = Arc::new(Mutex::new(true));
         let flag = Arc::clone(&active);
+        let label_ref = Arc::clone(&shared_label);
         let pal = pal.clone();
-        let label = label.to_owned();
         let started = Instant::now();
-        // Draw frame 0 synchronously so feedback appears on the first millisecond.
+        // Draw frame 0 synchronously inside synchronized output so feedback appears immediately.
         {
+            let cols = ratatui::crossterm::terminal::size()
+                .map_or(pal.width, |(c, _)| usize::from(c).saturating_sub(1))
+                .clamp(12, pal.width);
+            let line = spinner_line_fit(&pal, label, 0, Duration::ZERO, cols);
             let mut err = std::io::stderr();
-            let _ = write!(
-                err,
-                "\r\x1b[2K{}",
-                spinner_line(&pal, &label, 0, Duration::ZERO)
-            );
+            let _ = write!(err, "{SYNC_START}\r\x1b[2K{line}{SYNC_END}");
             let _ = err.flush();
         }
         let task = tokio::spawn(async move {
@@ -377,9 +679,13 @@ impl Spinner {
                 if !*guard {
                     break;
                 }
-                let line = spinner_line(&pal, &label, tick, started.elapsed());
+                let text = label_ref.lock().map(|g| g.clone()).unwrap_or_default();
+                let cols = ratatui::crossterm::terminal::size()
+                    .map_or(pal.width, |(c, _)| usize::from(c).saturating_sub(1))
+                    .clamp(12, pal.width);
+                let line = spinner_line_fit(&pal, &text, tick, started.elapsed(), cols);
                 let mut err = std::io::stderr();
-                let _ = write!(err, "\r\x1b[2K{line}");
+                let _ = write!(err, "{SYNC_START}\r\x1b[2K{line}{SYNC_END}");
                 let _ = err.flush();
                 drop(guard);
                 tick = tick.wrapping_add(1);
@@ -387,8 +693,17 @@ impl Spinner {
         });
         Self {
             active,
+            label: shared_label,
             task: Some(task),
             animated: true,
+        }
+    }
+
+    /// Updates the spinner's status label live (e.g. `"Checking safety…"`,
+    /// `"Retrying (2/3)…"`).
+    pub fn set_label(&self, label: impl Into<String>) {
+        if let Ok(mut guard) = self.label.lock() {
+            *guard = label.into();
         }
     }
 
@@ -399,7 +714,7 @@ impl Spinner {
             *guard = false;
             if was && self.animated {
                 let mut err = std::io::stderr();
-                let _ = err.write_all(b"\r\x1b[2K");
+                let _ = write!(err, "{SYNC_START}\r\x1b[2K{SYNC_END}");
                 let _ = err.flush();
             }
         }
@@ -696,36 +1011,48 @@ enum PasswordInput {
     Interrupted,
 }
 
+fn append_pasted_password(buf: &mut Zeroizing<String>, pasted: &str) {
+    for c in pasted.chars() {
+        if c == '\r' || c == '\n' {
+            break;
+        }
+        if !c.is_control() {
+            buf.push(c);
+        }
+    }
+}
+
 fn read_password_raw(pal: &Pal, user: &str, stop: &AtomicBool) -> PasswordInput {
     let Some(_raw) = RawGuard::enter() else {
         return PasswordInput::Declined;
     };
+    let mut pal = pal.clone();
     let mut buf = Zeroizing::new(String::new());
     let lock = if pal.is_ascii() { "*" } else { "◈" };
     let mask_ch = if pal.is_ascii() { '*' } else { '•' };
     let label = format!("Password for {user}:");
     let hint = "(Enter verify · Esc skip)";
-    let max_dots = pal
-        .width
-        .saturating_sub(label.len() + hint.len() + 12)
-        .clamp(8, 32);
 
-    let draw = |len: usize| {
+    let draw = |p: &Pal, len: usize| {
+        let max_dots = p
+            .width
+            .saturating_sub(label.len() + hint.len() + 12)
+            .clamp(8, 32);
         let shown = len.min(max_dots);
         let dots: String = std::iter::repeat_n(mask_ch, shown).collect();
         let mut err = std::io::stderr();
         let _ = write!(
             err,
-            "\r\x1b[2K{}  {} {} {}  {}",
-            pal.rail(),
-            pal.warn_bold(lock),
-            pal.cyber_bold(&label),
-            pal.accent_bold(&dots),
-            pal.dim(hint),
+            "{SYNC_START}\r\x1b[2K{}  {} {} {}  {}{SYNC_END}",
+            p.rail(),
+            p.warn_bold(lock),
+            p.cyber_bold(&label),
+            p.accent_bold(&dots),
+            p.dim(hint),
         );
         let _ = err.flush();
     };
-    draw(0);
+    draw(&pal, 0);
 
     let result = loop {
         if stop.load(Ordering::SeqCst) {
@@ -736,8 +1063,21 @@ fn read_password_raw(pal: &Pal, user: &str, stop: &AtomicBool) -> PasswordInput 
             Ok(false) => continue,
             Err(_) => break PasswordInput::Declined,
         }
-        let Ok(Event::Key(k)) = event::read() else {
-            continue;
+        let k = match event::read() {
+            Ok(Event::Paste(text)) => {
+                let text = Zeroizing::new(text);
+                append_pasted_password(&mut buf, &text);
+                draw(&pal, buf.chars().count());
+                continue;
+            }
+            Ok(Event::Resize(cols, _)) => {
+                pal.width = usize::from(cols).saturating_sub(2).clamp(20, 100);
+                draw(&pal, buf.chars().count());
+                continue;
+            }
+            Ok(Event::Key(k)) => k,
+            Ok(_) => continue,
+            Err(_) => break PasswordInput::Declined,
         };
         if k.kind != KeyEventKind::Press {
             continue;
@@ -748,7 +1088,7 @@ fn read_password_raw(pal: &Pal, user: &str, stop: &AtomicBool) -> PasswordInput 
             }
             KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 buf.clear();
-                draw(0);
+                draw(&pal, 0);
             }
             KeyCode::Esc => break PasswordInput::Declined,
             KeyCode::Enter => {
@@ -759,7 +1099,7 @@ fn read_password_raw(pal: &Pal, user: &str, stop: &AtomicBool) -> PasswordInput 
             }
             KeyCode::Backspace => {
                 buf.pop();
-                draw(buf.chars().count());
+                draw(&pal, buf.chars().count());
             }
             KeyCode::Char(c)
                 if !c.is_control()
@@ -768,14 +1108,14 @@ fn read_password_raw(pal: &Pal, user: &str, stop: &AtomicBool) -> PasswordInput 
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 buf.push(c);
-                draw(buf.chars().count());
+                draw(&pal, buf.chars().count());
             }
             _ => {}
         }
     };
 
     let mut err = std::io::stderr();
-    let _ = err.write_all(b"\r\x1b[2K");
+    let _ = write!(err, "{SYNC_START}\r\x1b[2K{SYNC_END}");
     let _ = err.flush();
     result
 }
@@ -824,7 +1164,7 @@ pub async fn ensure_sudo_auth(pal: &Pal, user: &str) -> SudoAuth {
             let mut err = std::io::stderr();
             let _ = write!(
                 err,
-                "\r\x1b[2K{}  {} {}",
+                "{SYNC_START}\r\x1b[2K{}  {} {}{SYNC_END}",
                 pal.rail(),
                 pal.warn_bold(lock_mark),
                 pal.dim("Verifying credentials…")
@@ -899,12 +1239,56 @@ mod tests {
     }
 
     #[test]
-    fn spinner_frame_formats_elapsed() {
+    fn suggest_reply_mapping() {
+        assert_eq!(parse_suggest_reply("", true), SuggestAction::Insert);
+        assert_eq!(parse_suggest_reply("i", true), SuggestAction::Insert);
+        assert_eq!(parse_suggest_reply("r", true), SuggestAction::Run);
+        assert_eq!(parse_suggest_reply("c", true), SuggestAction::Cancel);
+        assert_eq!(parse_suggest_reply("", false), SuggestAction::Cancel);
+        assert_eq!(parse_suggest_reply("i", false), SuggestAction::Cancel);
+        assert_eq!(parse_suggest_reply("y", false), SuggestAction::Run);
+        assert_eq!(
+            parse_suggest_reply("\x03", true),
+            SuggestAction::Interrupted
+        );
+    }
+
+    #[test]
+    fn spinner_frame_formats_elapsed_and_clamps_width() {
         let pal = Pal::plain(false, 80);
         let line = spinner_line(&pal, "Thinking…", 2, Duration::from_millis(1250));
         assert!(line.contains("Thinking…"), "{line}");
         assert!(line.contains("1.2s") || line.contains("1.3s"), "{line}");
         assert!(line.contains("Ctrl-C"), "{line}");
+        assert!(vis_width(&line) <= pal.width, "{line}");
+
+        for narrow in [20, 28, 40] {
+            let p = Pal::plain(false, narrow);
+            let clamped = spinner_line(
+                &p,
+                "Retrying provider request after transient failure (2/3)…",
+                3,
+                Duration::from_secs(12),
+            );
+            assert!(
+                vis_width(&clamped) <= p.width,
+                "spinner overflow at {narrow}: {clamped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn paste_password_strips_newline_and_controls() {
+        let mut buf = Zeroizing::new(String::new());
+        append_pasted_password(&mut buf, "s3cr\x07et!\nsecond-line");
+        assert_eq!(&*buf, "s3cret!");
+    }
+
+    #[test]
+    fn resize_row_reflow_accounts_for_wrapping() {
+        let widths = [40, 40, 40];
+        assert_eq!(visual_rows_for(&widths, 80), 3);
+        assert_eq!(visual_rows_for(&widths, 20), 6);
     }
 
     #[test]

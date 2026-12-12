@@ -89,8 +89,27 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Extract`] if any setting is outside its allowed range.
+    /// Returns [`Error::Extract`] if any setting is outside its allowed range
+    /// or holds an unrecognized option.
     pub fn validate(&self) -> Result<()> {
+        self.validate_ranges()?;
+        self.validate_choices()?;
+        if !valid_mux_prefix(&self.mux.prefix) {
+            return Err(Error::Extract(format!(
+                "mux.prefix must be a valid prefix like `C-b`, got `{}`",
+                self.mux.prefix
+            )));
+        }
+        if !valid_registry_url(&self.bundles.registry_url) {
+            return Err(Error::Extract(format!(
+                "bundles.registry_url must be an https://, http://, or file:// URL, got `{}`",
+                self.bundles.registry_url
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_ranges(&self) -> Result<()> {
         if !(10..=100).contains(&self.window.opacity) {
             return Err(Error::Extract(format!(
                 "window.opacity must be in 10..=100, got {}",
@@ -121,8 +140,108 @@ impl Config {
                 self.font.size
             )));
         }
+        if self.font.line_spacing == 0 {
+            return Err(Error::Extract(
+                "font.line_spacing must be greater than 0".to_owned(),
+            ));
+        }
+        if self.terminal.scroll_speed == 0 {
+            return Err(Error::Extract(
+                "terminal.scroll_speed must be greater than 0".to_owned(),
+            ));
+        }
         Ok(())
     }
+
+    fn validate_choices(&self) -> Result<()> {
+        let choices: &[(&str, &str, &[&str])] = &[
+            ("shell.edit_mode", &self.shell.edit_mode, &["emacs", "vi"]),
+            (
+                "shell.import_rc",
+                &self.shell.import_rc,
+                &["auto", "zsh", "bash", "off", "none"],
+            ),
+            (
+                "history.key_source",
+                &self.history.key_source,
+                &["auto", "keyring", "passphrase"],
+            ),
+            (
+                "window.appearance",
+                &self.window.appearance,
+                &["system", "light", "dark"],
+            ),
+            (
+                "window.titlebar",
+                &self.window.titlebar,
+                &["native", "transparent", "hidden"],
+            ),
+            (
+                "window.tab_bar",
+                &self.window.tab_bar,
+                &["auto", "always", "never"],
+            ),
+            (
+                "window.confirm_close",
+                &self.window.confirm_close,
+                &["processes", "always", "never"],
+            ),
+            (
+                "window.on_exit",
+                &self.window.on_exit,
+                &["close", "close_clean", "keep"],
+            ),
+            (
+                "window.new_tab_directory",
+                &self.window.new_tab_directory,
+                &["previous", "home", "custom"],
+            ),
+            (
+                "terminal.cursor_style",
+                &self.terminal.cursor_style,
+                &["block", "bar", "underline"],
+            ),
+            (
+                "terminal.bell",
+                &self.terminal.bell,
+                &["none", "visual", "sound", "audible", "both"],
+            ),
+            (
+                "terminal.links",
+                &self.terminal.links,
+                &["command_click", "click", "off"],
+            ),
+            (
+                "terminal.scroller",
+                &self.terminal.scroller,
+                &["overlay", "legacy"],
+            ),
+        ];
+        for &(key, val, allowed) in choices {
+            if !allowed.contains(&val) {
+                return Err(Error::Extract(format!(
+                    "{key} must be one of {}, got `{val}`",
+                    allowed.join(", ")
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_mux_prefix(spec: &str) -> bool {
+    let Some(rest) = spec.strip_prefix("C-").or_else(|| spec.strip_prefix("c-")) else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    matches!(chars.next(), Some(c) if !c.is_control()) && chars.next().is_none()
+}
+
+fn valid_registry_url(url: &str) -> bool {
+    ["https://", "http://", "file://"].iter().any(|scheme| {
+        url.strip_prefix(scheme)
+            .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace))
+    })
 }
 
 /// `[updates]` section of the macOS app.
@@ -180,6 +299,10 @@ pub struct WindowConfig {
     pub new_tab_directory: String,
     /// Folder used when `new_tab_directory` is `custom`.
     pub custom_directory: String,
+    /// Enable drop-down quick terminal mode.
+    pub quick_terminal: bool,
+    /// Keep background opacity on cells with explicit background colors.
+    pub translucent_cells: bool,
 }
 
 impl Default for WindowConfig {
@@ -203,6 +326,8 @@ impl Default for WindowConfig {
             on_exit: "close".to_owned(),
             new_tab_directory: "previous".to_owned(),
             custom_directory: String::new(),
+            quick_terminal: false,
+            translucent_cells: false,
         }
     }
 }
@@ -210,6 +335,7 @@ impl Default for WindowConfig {
 /// `[font]` section of the macOS app.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools, reason = "independent TOML switches")]
 pub struct FontConfig {
     /// Font family; empty, or a family that is not installed, uses the
     /// system monospaced font.
@@ -226,18 +352,21 @@ pub struct FontConfig {
     pub custom_block_glyphs: bool,
     /// Lowest text contrast ratio (1 means off, 21 is the maximum).
     pub min_contrast: u8,
+    /// Enable programming font ligatures.
+    pub ligatures: bool,
 }
 
 impl Default for FontConfig {
     fn default() -> Self {
         Self {
-            family: "Consolas".to_owned(),
+            family: String::new(),
             size: 13,
             line_spacing: 100,
             smoothing: true,
             bright_bold: true,
             custom_block_glyphs: true,
             min_contrast: 1,
+            ligatures: true,
         }
     }
 }
@@ -302,6 +431,8 @@ pub struct TerminalConfig {
     pub scroller: String,
     /// Draw with the GPU (Metal).
     pub gpu: bool,
+    /// Deliver desktop notifications silently without sound.
+    pub notify_silent: bool,
 }
 
 impl Default for TerminalConfig {
@@ -326,6 +457,7 @@ impl Default for TerminalConfig {
             scroll_speed: 100,
             scroller: "overlay".to_owned(),
             gpu: true,
+            notify_silent: false,
         }
     }
 }
@@ -385,6 +517,34 @@ pub struct KeysConfig {
     pub fullscreen: String,
     /// Open the settings.
     pub settings: String,
+    /// Toggle zoom for the focused pane.
+    pub zoom_pane: String,
+    /// Jump to the previous shell prompt mark.
+    pub jump_prev_prompt: String,
+    /// Jump to the next shell prompt mark.
+    pub jump_next_prompt: String,
+    /// Copy the output of the last command.
+    pub copy_last_output: String,
+    /// Broadcast keyboard input to all panes in the tab.
+    pub broadcast_input: String,
+    /// Reopen the most recently closed tab.
+    pub reopen_tab: String,
+    /// Rename the active tab.
+    pub rename_tab: String,
+    /// Open quick-select overlay for URLs, paths, and hashes.
+    pub quick_select: String,
+    /// Swap the focused pane with an adjacent pane.
+    pub swap_pane: String,
+    /// Detach the focused pane into its own tab or window.
+    pub detach_pane: String,
+    /// Resize the focused pane leftward.
+    pub resize_left: String,
+    /// Resize the focused pane rightward.
+    pub resize_right: String,
+    /// Resize the focused pane upward.
+    pub resize_up: String,
+    /// Resize the focused pane downward.
+    pub resize_down: String,
 }
 
 impl Default for KeysConfig {
@@ -416,6 +576,20 @@ impl Default for KeysConfig {
             font_reset: k("cmd+0"),
             fullscreen: k("cmd+ctrl+f"),
             settings: k("cmd+,"),
+            zoom_pane: k("cmd+shift+return"),
+            jump_prev_prompt: k("cmd+up"),
+            jump_next_prompt: k("cmd+down"),
+            copy_last_output: k("cmd+shift+c"),
+            broadcast_input: k("cmd+shift+i"),
+            reopen_tab: k("cmd+shift+t"),
+            rename_tab: k("cmd+shift+r"),
+            quick_select: k("cmd+shift+o"),
+            swap_pane: k("cmd+ctrl+s"),
+            detach_pane: k("cmd+ctrl+d"),
+            resize_left: k("cmd+ctrl+left"),
+            resize_right: k("cmd+ctrl+right"),
+            resize_up: k("cmd+ctrl+up"),
+            resize_down: k("cmd+ctrl+down"),
         }
     }
 }
@@ -512,6 +686,8 @@ pub struct UiConfig {
     pub highlight: bool,
     /// Show the exit status and duration of the last command on the right.
     pub right_prompt: bool,
+    /// Collapse previous prompts to a minimal marker after execution.
+    pub transient_prompt: bool,
 }
 
 impl Default for UiConfig {
@@ -524,6 +700,7 @@ impl Default for UiConfig {
             hot_reload: true,
             highlight: true,
             right_prompt: true,
+            transient_prompt: false,
         }
     }
 }
@@ -761,12 +938,7 @@ impl Loader {
         if env_hit {
             fig = fig.merge(
                 Env::prefixed("XSH_")
-                    .filter(|k| {
-                        let k = k.as_str().to_ascii_lowercase();
-                        ENV_SECTIONS
-                            .iter()
-                            .any(|s| k.strip_prefix(s).is_some_and(|r| r.starts_with("__")))
-                    })
+                    .filter(|k| is_env_section_key(k.as_str()))
                     .split("__"),
             );
         }
@@ -787,16 +959,24 @@ impl Loader {
     }
 }
 
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| s.get(prefix.len()..))
+        .flatten()
+}
+
+fn is_env_section_key(rest: &str) -> bool {
+    ENV_SECTIONS
+        .iter()
+        .any(|sec| strip_ascii_prefix(rest, sec).is_some_and(|after| after.starts_with("__")))
+}
+
 fn has_env_override() -> bool {
     std::env::vars_os().any(|(k, _)| {
-        k.to_str().is_some_and(|s| {
-            let lower = s.to_ascii_lowercase();
-            lower.strip_prefix("xsh_").is_some_and(|rest| {
-                ENV_SECTIONS
-                    .iter()
-                    .any(|sec| rest.strip_prefix(sec).is_some_and(|r| r.starts_with("__")))
-            })
-        })
+        k.to_str()
+            .and_then(|s| strip_ascii_prefix(s, "XSH_"))
+            .is_some_and(is_env_section_key)
     })
 }
 
@@ -829,13 +1009,78 @@ pub fn parse_toml<T: DeserializeOwned>(path: &Path, text: &str) -> Result<T> {
         // error does not push the column past where an editor shows it.
         let line_start = before.rfind('\n').map_or(0, |i| i + 1);
         let column = before.get(line_start..).map_or(0, |s| s.chars().count()) + 1;
+        let line_end = text
+            .get(line_start..)
+            .and_then(|rest| rest.find('\n'))
+            .map_or(text.len(), |i| line_start + i);
+        let source_line = text
+            .get(line_start..line_end)
+            .map(|s| s.trim_end_matches('\r').to_owned())
+            .filter(|s| !s.is_empty());
+        let message = e.message().trim().to_owned();
+        let suggestion = suggest_unknown_key(&message);
         Error::Invalid {
             path: path.to_path_buf(),
             line,
             column,
-            message: e.message().trim().to_owned(),
+            message,
+            source_line,
+            suggestion,
         }
     })
+}
+
+fn suggest_unknown_key(message: &str) -> Option<String> {
+    let after_unknown = message.split_once("unknown field `")?.1;
+    let (unknown, rest) = after_unknown.split_once('`')?;
+    let expected = rest.split_once("expected ")?.1;
+    let mut best: Option<(&str, usize)> = None;
+    let mut cursor = expected;
+    while let Some((_, tail)) = cursor.split_once('`') {
+        let Some((candidate, next)) = tail.split_once('`') else {
+            break;
+        };
+        let dist = damerau_levenshtein(unknown, candidate);
+        if best.is_none_or(|(_, d)| dist < d) {
+            best = Some((candidate, dist));
+        }
+        cursor = next;
+    }
+    let max_dist = (unknown.chars().count() / 2).clamp(1, 3);
+    best.filter(|&(_, dist)| dist <= max_dist)
+        .map(|(cand, _)| cand.to_owned())
+}
+
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let b: Vec<char> = b.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (m, n) = (a.len(), b.len());
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for (i, row) in dp.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut val = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                val = val.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = val;
+        }
+    }
+    dp[m][n]
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
@@ -986,32 +1231,34 @@ pub fn get_value(cfg: &Config, key: &str) -> Result<String> {
 /// Fails for an unknown key, a value of the wrong type, or a write error.
 pub fn set_value(paths: &Paths, key: &str, raw: &str) -> Result<()> {
     let (section, name) = split_key(key)?;
+    let default_doc = to_doc(&Config::default())?;
+    let default_val = default_doc
+        .get(section)
+        .and_then(|t| t.get(name))
+        .and_then(toml_edit::Item::as_value)
+        .ok_or_else(|| Error::Extract(format!("unknown setting `{key}`")))?;
     let file = paths.config_file();
     let text = read_optional(&file)?.unwrap_or_default();
+    parse_toml::<Config>(&file, &text)?;
     let mut doc = text
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| Error::Extract(e.to_string()))?;
-    let value = raw
-        .parse::<toml_edit::Value>()
-        .unwrap_or_else(|_| toml_edit::Value::from(raw));
-    let is_str = value.is_str();
+    let value = if default_val.is_str() {
+        // Keep string settings as strings even when `raw` looks like a number,
+        // boolean, or date (e.g. `1984` or `true`), while allowing explicitly
+        // quoted TOML strings like `"mono"`.
+        match raw.parse::<toml_edit::Value>() {
+            Ok(v) if v.is_str() => v,
+            _ => toml_edit::Value::from(raw),
+        }
+    } else {
+        raw.parse::<toml_edit::Value>()
+            .unwrap_or_else(|_| toml_edit::Value::from(raw))
+    };
     ensure_section(&mut doc, section);
     doc[section][name] = toml_edit::Item::Value(value);
-    let mut new = doc.to_string();
-    if let Err(e) = parse_toml::<Config>(&file, &new).and_then(|c| c.validate()) {
-        // `1984` or `true` for a text setting: keep the text as typed.
-        if is_str {
-            return Err(e);
-        }
-        doc[section][name] = toml_edit::value(raw);
-        new = doc.to_string();
-        if parse_toml::<Config>(&file, &new)
-            .and_then(|c| c.validate())
-            .is_err()
-        {
-            return Err(e);
-        }
-    }
+    let new = doc.to_string();
+    parse_toml::<Config>(&file, &new)?.validate()?;
     write_atomic(&file, &new)
 }
 
@@ -1019,13 +1266,15 @@ pub fn set_value(paths: &Paths, key: &str, raw: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Fails if the file is invalid or cannot be written.
+/// Fails if the key is unknown, the file is invalid, or the file cannot be written.
 pub fn unset_value(paths: &Paths, key: &str) -> Result<()> {
     let (section, name) = split_key(key)?;
+    get_value(&Config::default(), key)?;
     let file = paths.config_file();
     let Some(text) = read_optional(&file)? else {
         return Ok(());
     };
+    parse_toml::<Config>(&file, &text)?;
     let mut doc = text
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| Error::Extract(e.to_string()))?;
@@ -1035,7 +1284,9 @@ pub fn unset_value(paths: &Paths, key: &str) -> Result<()> {
     {
         t.remove(name);
     }
-    write_atomic(&file, &doc.to_string())
+    let new = doc.to_string();
+    parse_toml::<Config>(&file, &new)?.validate()?;
+    write_atomic(&file, &new)
 }
 
 /// Reads and parses a TOML file with [`parse_toml`].
@@ -1364,5 +1615,168 @@ mod tests {
         assert_eq!(cfg.window.rows, 5);
         assert_eq!(cfg.font.size, 96);
         Ok(())
+    }
+
+    #[test]
+    fn modern_defaults_and_keys_are_wired() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let cfg = Config::default();
+        assert_eq!(cfg.font.family, "");
+        assert!(cfg.font.ligatures);
+        assert!(!cfg.ui.transient_prompt);
+        assert!(!cfg.terminal.notify_silent);
+        assert!(!cfg.window.quick_terminal);
+        assert!(!cfg.window.translucent_cells);
+        assert_eq!(cfg.keys.zoom_pane, "cmd+shift+return");
+        assert_eq!(cfg.keys.jump_prev_prompt, "cmd+up");
+        assert_eq!(cfg.keys.jump_next_prompt, "cmd+down");
+        assert_eq!(cfg.keys.copy_last_output, "cmd+shift+c");
+        assert_eq!(cfg.keys.broadcast_input, "cmd+shift+i");
+        assert_eq!(cfg.keys.reopen_tab, "cmd+shift+t");
+        assert_eq!(cfg.keys.rename_tab, "cmd+shift+r");
+        assert_eq!(cfg.keys.quick_select, "cmd+shift+o");
+        assert_eq!(cfg.keys.swap_pane, "cmd+ctrl+s");
+        assert_eq!(cfg.keys.detach_pane, "cmd+ctrl+d");
+        assert_eq!(cfg.keys.resize_left, "cmd+ctrl+left");
+        assert_eq!(cfg.keys.resize_right, "cmd+ctrl+right");
+        assert_eq!(cfg.keys.resize_up, "cmd+ctrl+up");
+        assert_eq!(cfg.keys.resize_down, "cmd+ctrl+down");
+
+        let all = keys()?;
+        for expected in [
+            "font.ligatures",
+            "ui.transient_prompt",
+            "terminal.notify_silent",
+            "window.quick_terminal",
+            "window.translucent_cells",
+            "keys.zoom_pane",
+            "keys.jump_prev_prompt",
+            "keys.jump_next_prompt",
+            "keys.copy_last_output",
+            "keys.broadcast_input",
+            "keys.reopen_tab",
+            "keys.rename_tab",
+            "keys.quick_select",
+            "keys.swap_pane",
+            "keys.detach_pane",
+            "keys.resize_left",
+            "keys.resize_right",
+            "keys.resize_up",
+            "keys.resize_down",
+        ] {
+            assert!(all.iter().any(|k| k == expected), "missing key {expected}");
+        }
+
+        // Legacy partial config still deserializes with new defaults.
+        let legacy = parse_toml::<Config>(Path::new("old.toml"), "[font]\nsize = 14\n")?;
+        assert_eq!(legacy.font.size, 14);
+        assert_eq!(legacy.font.family, "");
+        assert!(legacy.font.ligatures);
+        assert_eq!(legacy.keys.zoom_pane, "cmd+shift+return");
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_validation_checks_enums_and_urls()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (_dir, paths) = setup()?;
+        for (key, bad) in [
+            ("shell.edit_mode", "nano"),
+            ("shell.import_rc", "fish"),
+            ("history.key_source", "disk"),
+            ("window.titlebar", "minimal"),
+            ("window.tab_bar", "sometimes"),
+            ("window.confirm_close", "maybe"),
+            ("terminal.cursor_style", "beam"),
+            ("terminal.bell", "beep"),
+            ("terminal.links", "double_click"),
+            ("mux.prefix", ""),
+            ("mux.prefix", "b"),
+            ("mux.prefix", "C-ab"),
+            ("font.line_spacing", "0"),
+            ("terminal.scroll_speed", "0"),
+            ("bundles.registry_url", "ftp://example.com/r.json"),
+            ("bundles.registry_url", "https://"),
+            ("bundles.registry_url", "not a url"),
+        ] {
+            assert!(
+                set_value(&paths, key, bad).is_err(),
+                "{key}={bad} must be rejected"
+            );
+        }
+        for (key, ok) in [
+            ("shell.edit_mode", "vi"),
+            ("shell.import_rc", "none"),
+            ("history.key_source", "passphrase"),
+            ("window.titlebar", "transparent"),
+            ("window.tab_bar", "never"),
+            ("window.confirm_close", "never"),
+            ("terminal.cursor_style", "bar"),
+            ("terminal.bell", "audible"),
+            ("terminal.bell", "sound"),
+            ("terminal.links", "off"),
+            ("mux.prefix", "C-a"),
+            ("font.line_spacing", "120"),
+            ("terminal.scroll_speed", "150"),
+            ("bundles.registry_url", "file:///tmp/registry.json"),
+            ("bundles.registry_url", "http://127.0.0.1:8080/reg.json"),
+        ] {
+            set_value(&paths, key, ok)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_errors_include_source_caret_and_suggestion()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let path = Path::new("config.toml");
+        let err = parse_toml::<Config>(path, "[ui]\nthme = \"x\"\n")
+            .err()
+            .ok_or("expected parse error")?;
+        let rendered = err.to_string();
+        assert!(rendered.starts_with("config.toml:2:1:"), "{rendered}");
+        assert!(rendered.contains("2 | thme = \"x\""), "{rendered}");
+        assert!(rendered.contains("  | ^"), "{rendered}");
+        assert!(rendered.contains("did you mean `theme`?"), "{rendered}");
+
+        // Transposition typo in another section.
+        let err = parse_toml::<Config>(path, "[window]\nopactiy = 80\n")
+            .err()
+            .ok_or("expected parse error")?;
+        assert!(err.to_string().contains("did you mean `opacity`?"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn unset_value_validates_file_and_key() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let (_dir, paths) = setup()?;
+        assert!(unset_value(&paths, "ui.nonexistent").is_err());
+        std::fs::write(paths.config_file(), "[ui]\nthme = \"broken\"\n")?;
+        assert!(matches!(
+            unset_value(&paths, "ui.theme"),
+            Err(Error::Invalid { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn ascii_prefix_env_matching_works_without_allocation() {
+        assert_eq!(
+            strip_ascii_prefix("XSH_UI__THEME", "XSH_"),
+            Some("UI__THEME")
+        );
+        assert_eq!(
+            strip_ascii_prefix("xsh_ui__theme", "XSH_"),
+            Some("ui__theme")
+        );
+        assert_eq!(
+            strip_ascii_prefix("Xsh_Mux__Prefix", "XSH_"),
+            Some("Mux__Prefix")
+        );
+        assert_eq!(strip_ascii_prefix("PATH", "XSH_"), None);
+        assert_eq!(strip_ascii_prefix("🦀", "XSH_"), None);
+        assert!(is_env_section_key("UI__THEME"));
+        assert!(is_env_section_key("keys__zoom_pane"));
+        assert!(!is_env_section_key("CONFIG_DIR"));
+        assert!(!is_env_section_key("HISTORY_PASSPHRASE"));
     }
 }

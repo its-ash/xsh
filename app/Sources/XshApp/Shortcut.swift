@@ -18,13 +18,15 @@ struct Shortcut {
     ]
 
     init?(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
         // `+` is both the separator and a possible key.
-        var parts = text.lowercased().split(separator: "+", omittingEmptySubsequences: false).map(String.init)
-        if text == "+" {
+        var parts = trimmed.lowercased().split(separator: "+", omittingEmptySubsequences: false).map(String.init)
+        if trimmed == "+" {
             parts = ["+"]
-        } else if text.hasSuffix("++") {
+        } else if trimmed.hasSuffix("++") {
             parts = parts.dropLast(2) + ["+"]
-        } else if text.hasSuffix("+") {
+        } else if trimmed.hasSuffix("+") {
             return nil
         }
         guard let last = parts.popLast(), !last.isEmpty else { return nil }
@@ -39,6 +41,24 @@ struct Shortcut {
             default: return nil
             }
         }
+    }
+
+    /// Canonical key string for duplicate / conflict detection.
+    var normalized: String {
+        var parts: [String] = []
+        if modifiers.contains(.command) { parts.append("cmd") }
+        if modifiers.contains(.control) { parts.append("ctrl") }
+        if modifiers.contains(.option) { parts.append("alt") }
+        if modifiers.contains(.shift) { parts.append("shift") }
+        let canonicalKey: String
+        switch key {
+        case "enter": canonicalKey = "return"
+        case "escape": canonicalKey = "esc"
+        case "backspace": canonicalKey = "delete"
+        default: canonicalKey = key
+        }
+        parts.append(canonicalKey)
+        return parts.joined(separator: "+")
     }
 
     /// Text and modifiers for a menu item.
@@ -85,8 +105,13 @@ struct Shortcut {
         case kVK_UpArrow: return "up"
         case kVK_DownArrow: return "down"
         case kVK_Space: return "space"
-        case kVK_Return: return "enter"
+        case kVK_Return: return "return"
         case kVK_Tab: return "tab"
+        case kVK_Delete, kVK_ForwardDelete: return "delete"
+        case kVK_Home: return "home"
+        case kVK_End: return "end"
+        case kVK_PageUp: return "pageup"
+        case kVK_PageDown: return "pagedown"
         default: break
         }
         if let f = fKeys[Int(e.keyCode)] { return f }
@@ -98,6 +123,8 @@ struct Shortcut {
     private static let fKeys: [Int: String] = [
         kVK_F1: "f1", kVK_F2: "f2", kVK_F3: "f3", kVK_F4: "f4", kVK_F5: "f5", kVK_F6: "f6",
         kVK_F7: "f7", kVK_F8: "f8", kVK_F9: "f9", kVK_F10: "f10", kVK_F11: "f11", kVK_F12: "f12",
+        kVK_F13: "f13", kVK_F14: "f14", kVK_F15: "f15", kVK_F16: "f16", kVK_F17: "f17",
+        kVK_F18: "f18", kVK_F19: "f19", kVK_F20: "f20",
     ]
 
     /// Symbols such as `⌘⇧D`, for the settings.
@@ -108,7 +135,12 @@ struct Shortcut {
         if s.modifiers.contains(.option) { out += "⌥" }
         if s.modifiers.contains(.shift) { out += "⇧" }
         if s.modifiers.contains(.command) { out += "⌘" }
-        let names = ["left": "←", "right": "→", "up": "↑", "down": "↓", "enter": "↩", "tab": "⇥", "space": "Space"]
+        let names = [
+            "left": "←", "right": "→", "up": "↑", "down": "↓",
+            "enter": "↩", "return": "↩", "tab": "⇥", "space": "Space",
+            "esc": "⎋", "escape": "⎋", "delete": "⌫", "backspace": "⌫",
+            "home": "↖", "end": "↘", "pageup": "⇞", "pagedown": "⇟",
+        ]
         return out + (names[s.key] ?? s.key.uppercased())
     }
 
@@ -123,11 +155,14 @@ struct Shortcut {
             "s": kVK_ANSI_S, "t": kVK_ANSI_T, "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
             "y": kVK_ANSI_Y, "z": kVK_ANSI_Z, "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3,
             "4": kVK_ANSI_4, "5": kVK_ANSI_5, "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9,
-            "`": kVK_ANSI_Grave, "-": kVK_ANSI_Minus, "=": kVK_ANSI_Equal, "[": kVK_ANSI_LeftBracket,
-            "]": kVK_ANSI_RightBracket, ";": kVK_ANSI_Semicolon, "'": kVK_ANSI_Quote, ",": kVK_ANSI_Comma,
-            ".": kVK_ANSI_Period, "/": kVK_ANSI_Slash, "\\": kVK_ANSI_Backslash, "space": kVK_Space,
-            "enter": kVK_Return, "tab": kVK_Tab, "left": kVK_LeftArrow, "right": kVK_RightArrow, "up": kVK_UpArrow,
-            "down": kVK_DownArrow,
+            "`": kVK_ANSI_Grave, "-": kVK_ANSI_Minus, "=": kVK_ANSI_Equal, "+": kVK_ANSI_Equal,
+            "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket, ";": kVK_ANSI_Semicolon,
+            "'": kVK_ANSI_Quote, ",": kVK_ANSI_Comma, ".": kVK_ANSI_Period, "/": kVK_ANSI_Slash,
+            "\\": kVK_ANSI_Backslash, "space": kVK_Space, "enter": kVK_Return, "return": kVK_Return,
+            "tab": kVK_Tab, "esc": kVK_Escape, "escape": kVK_Escape,
+            "delete": kVK_Delete, "backspace": kVK_Delete, "forwarddelete": kVK_ForwardDelete,
+            "home": kVK_Home, "end": kVK_End, "pageup": kVK_PageUp, "pagedown": kVK_PageDown,
+            "left": kVK_LeftArrow, "right": kVK_RightArrow, "up": kVK_UpArrow, "down": kVK_DownArrow,
         ]
         let f = Self.fKeys.first { $0.value == key }?.key
         return (map[key] ?? f).map(UInt32.init)
@@ -136,14 +171,14 @@ struct Shortcut {
     var carbonModifiers: UInt32 {
         var m = 0
         if modifiers.contains(.command) { m |= cmdKey }
-        if modifiers.contains(.shift) { m |= shiftKey }
+        if modifiers.contains(.shift) || key == "+" { m |= shiftKey }
         if modifiers.contains(.option) { m |= optionKey }
         if modifiers.contains(.control) { m |= controlKey }
         return UInt32(m)
     }
 }
 
-/// Shows or hides the app from any other app.
+/// Shows or hides the app (or the Quick Terminal overlay) from any other app.
 enum GlobalHotkey {
     private static var ref: EventHotKeyRef?
     private static var current = ""
@@ -168,11 +203,25 @@ enum GlobalHotkey {
     }
 
     private static func toggle() {
-        if NSApp.isActive, NSApp.keyWindow != nil {
+        if Store.shared.bool("window.quick_terminal") {
+            QuickTerminalController.shared.toggle()
+            return
+        }
+        if NSApp.isActive, let key = NSApp.keyWindow, !key.isMiniaturized, key.isVisible {
             NSApp.hide(nil)
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-            if TerminalWindow.all.isEmpty { Terminals.newWindow(profile: nil) }
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if TerminalWindow.all.isEmpty {
+            Terminals.newWindow(profile: nil)
+            return
+        }
+        let visible = TerminalWindow.all.compactMap(\.window).first { $0.isVisible && !$0.isMiniaturized }
+        if let visible {
+            visible.makeKeyAndOrderFront(nil)
+        } else if let minimized = TerminalWindow.all.compactMap(\.window).first {
+            minimized.deminiaturize(nil)
+            minimized.makeKeyAndOrderFront(nil)
         }
     }
 }

@@ -55,6 +55,9 @@ public protocol LocalProcessTerminalViewDelegate: AnyObject {
     /// Receives the current OSC 7501 records on the main actor.
     func programStatusChanged(source: TerminalView, records: [TerminalProgramStatus])
 
+    // xsh vendor patch: forward OSC 9 / OSC 777 notifications
+    func notify(source: TerminalView, title: String, body: String)
+
     // MARK: Kitty clipboard protocol, OSC 5522
     //
     // ``LocalProcessTerminalView`` is its own ``TerminalViewDelegate``, so the
@@ -99,6 +102,8 @@ public protocol LocalProcessTerminalViewDelegate: AnyObject {
 public extension LocalProcessTerminalViewDelegate {
     func programStatusChanged(source: TerminalView, records: [TerminalProgramStatus]) {}
     func processFailedToStart(source: TerminalView, error: LocalProcessError) {}
+    // xsh vendor patch: default empty notification handler
+    func notify(source: TerminalView, title: String, body: String) {}
 
     func kittyClipboardCapabilities(source: TerminalView) -> KittyClipboardCapabilities {
         []
@@ -492,6 +497,11 @@ open class LocalProcessTerminalView: TerminalView, TerminalViewDelegate {
 
     open func programStatusChanged(source: TerminalView, records: [TerminalProgramStatus]) {
         processDelegate?.programStatusChanged(source: source, records: records)
+    }
+
+    // xsh vendor patch: forward desktop notifications to processDelegate
+    open func notify(source: TerminalView, title: String, body: String) {
+        processDelegate?.notify(source: source, title: title, body: body)
     }
     
     /// Left over from SwiftTerm 1.0, when this view was the process delegate.

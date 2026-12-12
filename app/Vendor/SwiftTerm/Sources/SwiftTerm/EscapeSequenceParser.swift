@@ -785,7 +785,12 @@ final class EscapeSequenceParser {
         case 8:    terminal.oscHyperlink(data)
         case 9:
             if !terminal.oscProgressReport(data) {
-                terminal.log ("SwiftTerm: Unknown OSC code: \(code)")
+                // xsh vendor patch: forward non-9;4 OSC 9 payloads as desktop notifications
+                if let msg = terminalStringUTF8(data), !msg.isEmpty, msg != "4", !msg.hasPrefix("4;") {
+                    terminal.tdel?.notify(source: terminal, title: "", body: msg)
+                } else {
+                    terminal.log ("SwiftTerm: Unknown OSC code: \(code)")
+                }
             }
         case 10:   terminal.oscSetColors(data, startAt: 0)
         case 11:   terminal.oscSetColors(data, startAt: 1)

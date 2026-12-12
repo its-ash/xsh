@@ -57,6 +57,15 @@ struct SettingsPage: Identifiable, Hashable {
     func hash(into h: inout Hasher) { h.combine(id) }
 }
 
+/// A searchable action that lives inside one of the Settings pages.
+struct SettingsAction: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let pageID: String
+    let keywords: String
+}
+
 enum Catalog {
     static let pages: [SettingsPage] = [
         SettingsPage(id: "general", title: "General", icon: "gearshape", groups: [
@@ -104,6 +113,8 @@ enum Catalog {
                 Setting("font.family", "Font", .font),
                 Setting("font.size", "Size", .number(6...96, step: 1, unit: "pt")),
                 Setting("font.line_spacing", "Line height", .slider(80...200, unit: "%")),
+                Setting("font.ligatures", "Enable font ligatures", .toggle,
+                        "Combine multi-character operators such as -> and != into single glyphs."),
                 Setting("font.smoothing", "Smooth the text", .toggle),
             ]),
             SettingGroup("Drawing", [
@@ -130,8 +141,12 @@ enum Catalog {
                 ])),
                 Setting("window.opacity", "Background opacity", .slider(10...100, unit: "%")),
                 Setting("window.blur", "Blur behind the window", .toggle, "Only applies when the opacity is below 100%."),
+                Setting("window.translucent_cells", "Translucent colored cell backgrounds", .toggle,
+                        "Applies window opacity to explicit cell backgrounds when opacity is below 100%."),
                 Setting("window.always_on_top", "Keep above other windows", .toggle),
                 Setting("window.dim_inactive_panes", "Dim panes without focus", .toggle),
+                Setting("window.quick_terminal", "Quick terminal dropdown overlay", .toggle,
+                        "Global hotkey toggles a floating dropdown above all Spaces and full-screen apps."),
             ]),
         ]),
 
@@ -171,6 +186,8 @@ enum Catalog {
                 Setting("terminal.bell", "Bell", .choice([
                     ("visual", "Flash"), ("sound", "Sound"), ("both", "Flash and sound"), ("none", "Off"),
                 ])),
+                Setting("terminal.notify_silent", "Silent desktop notifications", .toggle,
+                        "Deliver OSC 9 and OSC 777 notifications without a sound."),
                 Setting("terminal.gpu", "Draw with the GPU (Metal)", .toggle),
             ]),
         ]),
@@ -182,6 +199,8 @@ enum Catalog {
             SettingGroup("Windows and tabs", [
                 Setting("keys.new_window", "New window", .shortcut),
                 Setting("keys.new_tab", "New tab", .shortcut),
+                Setting("keys.reopen_tab", "Reopen closed tab", .shortcut),
+                Setting("keys.rename_tab", "Rename tab", .shortcut),
                 Setting("keys.close", "Close pane or tab", .shortcut),
                 Setting("keys.next_tab", "Next tab", .shortcut),
                 Setting("keys.previous_tab", "Previous tab", .shortcut),
@@ -191,18 +210,30 @@ enum Catalog {
             SettingGroup("Panes", [
                 Setting("keys.split_right", "Split right", .shortcut),
                 Setting("keys.split_down", "Split down", .shortcut),
+                Setting("keys.zoom_pane", "Zoom pane", .shortcut),
+                Setting("keys.swap_pane", "Swap pane", .shortcut),
+                Setting("keys.detach_pane", "Detach pane to new tab", .shortcut),
                 Setting("keys.equalize_panes", "Make panes equal", .shortcut),
+                Setting("keys.broadcast_input", "Broadcast input to all panes", .shortcut),
                 Setting("keys.next_pane", "Next pane", .shortcut),
                 Setting("keys.previous_pane", "Previous pane", .shortcut),
                 Setting("keys.focus_left", "Pane to the left", .shortcut),
                 Setting("keys.focus_right", "Pane to the right", .shortcut),
                 Setting("keys.focus_up", "Pane above", .shortcut),
                 Setting("keys.focus_down", "Pane below", .shortcut),
+                Setting("keys.resize_left", "Resize pane left", .shortcut),
+                Setting("keys.resize_right", "Resize pane right", .shortcut),
+                Setting("keys.resize_up", "Resize pane up", .shortcut),
+                Setting("keys.resize_down", "Resize pane down", .shortcut),
             ]),
-            SettingGroup("Text", [
+            SettingGroup("Text and prompts", [
                 Setting("keys.find", "Find", .shortcut),
                 Setting("keys.find_next", "Find next", .shortcut),
                 Setting("keys.find_previous", "Find previous", .shortcut),
+                Setting("keys.quick_select", "Quick select hints", .shortcut),
+                Setting("keys.copy_last_output", "Copy last command output", .shortcut),
+                Setting("keys.jump_prev_prompt", "Jump to previous prompt", .shortcut),
+                Setting("keys.jump_next_prompt", "Jump to next prompt", .shortcut),
                 Setting("keys.clear_scrollback", "Clear scrollback", .shortcut),
                 Setting("keys.reset", "Reset terminal", .shortcut),
                 Setting("keys.font_bigger", "Bigger text", .shortcut),
@@ -219,6 +250,8 @@ enum Catalog {
                 Setting("shell.autosuggest", "Suggest from history while typing", .toggle),
                 Setting("ui.highlight", "Color the command line", .toggle),
                 Setting("ui.right_prompt", "Show status and duration on the right", .toggle),
+                Setting("ui.transient_prompt", "Transient prompt", .toggle,
+                        "Shrink previous prompts to a compact marker after commands run."),
                 Setting("shell.suggest_typos", "Suggest close names for an unknown command", .toggle),
             ]),
             SettingGroup("Behaviour", [
@@ -305,5 +338,26 @@ enum Catalog {
         SettingsPage(id: "advanced", title: "Advanced", icon: "wrench.and.screwdriver", groups: [], extra: .advanced),
     ]
 
+    static let actions: [SettingsAction] = [
+        SettingsAction(id: "default-terminal", title: "Make xsh the Default Terminal", subtitle: "General", pageID: "general", keywords: "default terminal ssh script command tool"),
+        SettingsAction(id: "install-cli", title: "Install xsh CLI in ~/.local/bin", subtitle: "General", pageID: "general", keywords: "cli command-line tool symlink path"),
+        SettingsAction(id: "import-theme", title: "Import Theme / Open Themes Folder", subtitle: "Appearance", pageID: "appearance", keywords: "theme toml import folder colors ansi"),
+        SettingsAction(id: "manage-profiles", title: "Add or Edit Session Profiles", subtitle: "Profiles", pageID: "profiles", keywords: "profile session shell directory"),
+        SettingsAction(id: "manage-bundles", title: "Install or Update Bundles", subtitle: "Bundles", pageID: "bundles", keywords: "bundle plugin registry install"),
+        SettingsAction(id: "history-actions", title: "Pause, Resume, Export, or Clear History", subtitle: "History", pageID: "history", keywords: "history pause resume export delete clear"),
+        SettingsAction(id: "ai-keys", title: "Configure AI Provider & API Keys", subtitle: "AI", pageID: "ai", keywords: "ai openai anthropic ollama custom key keychain"),
+        SettingsAction(id: "config-files", title: "Open Config Files & Folders / Reset All Settings", subtitle: "Advanced", pageID: "advanced", keywords: "config.toml ai.toml init.xsh finder reset backup"),
+    ]
+
     static var all: [Setting] { pages.flatMap { $0.groups.flatMap(\.items) } }
+    static var allShortcuts: [Setting] {
+        all.filter {
+            if case .shortcut = $0.kind { return true }
+            return false
+        }
+    }
+
+    static func page(id: String) -> SettingsPage? {
+        pages.first { $0.id == id }
+    }
 }

@@ -235,9 +235,17 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         
         public init(font baseFont: NSFont, fontSize: CGFloat? = nil) {
             self.normal = baseFont
-            self.bold = NSFontManager.shared.convert(baseFont, toHaveTrait: [.boldFontMask])
-            self.italic = NSFontManager.shared.convert(baseFont, toHaveTrait: [.italicFontMask])
-            self.boldItalic = NSFontManager.shared.convert(baseFont, toHaveTrait: [.italicFontMask, .boldFontMask])
+            // xsh vendor patch: preserve OpenType/AAT feature settings (e.g. ligatures off) on derived faces
+            let features = baseFont.fontDescriptor.object(forKey: .featureSettings)
+            func derive(_ traits: NSFontTraitMask) -> NSFont {
+                let converted = NSFontManager.shared.convert(baseFont, toHaveTrait: traits)
+                guard let features else { return converted }
+                let desc = converted.fontDescriptor.addingAttributes([.featureSettings: features])
+                return NSFont(descriptor: desc, size: converted.pointSize) ?? converted
+            }
+            self.bold = derive([.boldFontMask])
+            self.italic = derive([.italicFontMask])
+            self.boldItalic = derive([.italicFontMask, .boldFontMask])
         }
 
         // Expected by the shared rendering code
@@ -3654,13 +3662,17 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         guard let term = termFromBar ?? findPasteboardString(), !term.isEmpty else {
             return
         }
+        // xsh vendor patch: keep findBarTerm synced and refresh match count
+        findBarTerm = term
         updateFindPasteboard(term)
         let options = findBar?.options ?? SearchOptions()
+        findBarOptions = options
         if next {
             _ = findNext(term, options: options)
         } else {
             _ = findPrevious(term, options: options)
         }
+        updateFindBarMatchCount()
     }
 
     private func setFindPasteboardFromSelection() {
@@ -3714,7 +3726,8 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
             bar.topAnchor.constraint(equalTo: topAnchor, constant: 8),
             bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             bar.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 8),
-            bar.widthAnchor.constraint(lessThanOrEqualToConstant: 520)
+            // xsh vendor patch: widen max width slightly for live match counter
+            bar.widthAnchor.constraint(lessThanOrEqualToConstant: 580)
         ])
         findBar = bar
         return bar
@@ -3722,18 +3735,25 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     private func showFindBar(prefillSelection: Bool) {
         let bar = ensureFindBar()
+        // xsh vendor patch: keep find bar above Metal layer view
+        addSubview(bar, positioned: .above, relativeTo: nil)
         bar.isHidden = false
         let selectedText = prefillSelection ? withTerminal({ _ in selection.getSelectedText() }) : nil
         let initial = (selectedText?.isEmpty == false) ? selectedText : findPasteboardString()
         if let initial {
             bar.searchText = initial
             handleFindBarSearchChanged(initial)
+        } else {
+            bar.setMatchSummary(index: 0, total: 0, termIsEmpty: true)
         }
         bar.focus()
     }
 
     private func hideFindBar() {
         findBar?.isHidden = true
+        // xsh vendor patch: clear active search highlights and match counter on hide
+        findBar?.setMatchSummary(index: 0, total: 0, termIsEmpty: true)
+        clearSearch()
         window?.makeFirstResponder(self)
     }
 
@@ -3741,17 +3761,34 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
         findBarTerm = term
         if term.isEmpty {
             clearSearch()
+            // xsh vendor patch: hide match counter when search text is cleared
+            findBar?.setMatchSummary(index: 0, total: 0, termIsEmpty: true)
             return
         }
         updateFindPasteboard(term)
         _ = findNext(term, options: findBarOptions)
+        // xsh vendor patch: display live match count
+        updateFindBarMatchCount()
     }
 
     private func handleFindBarOptionsChanged(_ options: SearchOptions) {
         findBarOptions = options
         if !findBarTerm.isEmpty {
             _ = findNext(findBarTerm, options: options)
+            // xsh vendor patch: refresh match count when options change
+            updateFindBarMatchCount()
         }
+    }
+
+    // xsh vendor patch: compute and display match summary in the find bar
+    private func updateFindBarMatchCount() {
+        guard let bar = findBar, !bar.isHidden else { return }
+        if findBarTerm.isEmpty {
+            bar.setMatchSummary(index: 0, total: 0, termIsEmpty: true)
+            return
+        }
+        let summary = searchMatchSummary(findBarTerm, options: findBarOptions, limit: 1000)
+        bar.setMatchSummary(index: summary.index, total: summary.total, termIsEmpty: false)
     }
     
     nonisolated open func selectionChanged(source: Terminal) {
@@ -5204,6 +5241,12 @@ open class TerminalView: NSView, NSUserInterfaceValidations, TerminalDelegate {
 
     // Set only while a checked link is sent to the delegate.
     var approvedLinkForDelegate: URL?
+
+    // xsh vendor patch: resolve relative implicit file links against the shell's working directory
+    public var linkBaseDirectoryProvider: (() -> String?)?
+
+    // xsh vendor patch: main-thread user input callback for broadcast-input mode
+    public var onUserInputBytes: (([UInt8]) -> Void)?
 }
 
 extension TerminalView: @MainActor NSTextInputClient {}

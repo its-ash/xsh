@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use rushy_history::crypto::{Cipher, Key, KeySource};
-use rushy_history::fuzzy::rank;
+use rushy_history::fuzzy::{rank, rank_with_indices};
 use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -111,4 +111,28 @@ fn fuzzy_edge_cases() {
     // A very long item is ranked without trouble.
     let long = "a".repeat(100_000);
     assert_eq!(rank("aaa", &[long.as_str()]), [0]);
+}
+
+#[test]
+fn rank_with_indices_returns_scores_and_sorted_positions() {
+    let items = ["git status", "ls -la", "git stash", "cargo test"];
+    let empty = rank_with_indices("", &items);
+    assert_eq!(empty.len(), 4);
+    assert_eq!(empty[0].index, 0);
+    assert!(empty[0].positions.is_empty());
+
+    let hits = rank_with_indices("gst", &items);
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].index, 0);
+    assert!(hits[0].score > 0);
+    assert_eq!(hits[0].positions, vec![0, 4, 5]);
+    assert!(hits[0].positions.windows(2).all(|w| w[0] < w[1]));
+
+    // Multi-word query deduplicates and sorts matched positions.
+    let multi = rank_with_indices("test cargo", &items);
+    assert_eq!(multi.len(), 1);
+    assert_eq!(multi[0].index, 3);
+    assert!(multi[0].positions.windows(2).all(|w| w[0] < w[1]));
+    assert!(multi[0].positions.contains(&0));
+    assert!(multi[0].positions.contains(&6));
 }

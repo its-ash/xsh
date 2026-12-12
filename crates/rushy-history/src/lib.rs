@@ -14,7 +14,8 @@ pub mod fuzzy;
 mod store;
 
 pub use error::{Error, Result};
-pub use store::{Entry, HistoryStore, NewEntry, now_ms};
+pub use fuzzy::RankedMatch;
+pub use store::{Entry, HistoryFilter, HistoryStore, NewEntry, SearchHit, now_ms};
 
 /// Keychain service name for the history key.
 pub const KEYRING_SERVICE: &str = "xsh-history";

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 use crate::layout::{Axis, Dir, Layout, Rect, neighbor};
 use crate::pane::{Pane, PaneCommand, PaneEvent, PaneId};
@@ -37,7 +37,7 @@ pub struct SessionInfo {
 }
 
 /// A window in the attached session, as shown in the status bar.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WindowInfo {
     /// 0-based index.
     pub index: usize,
@@ -45,6 +45,12 @@ pub struct WindowInfo {
     pub active: bool,
     /// Pane count.
     pub panes: usize,
+    /// Optional user-assigned window title.
+    #[serde(default)]
+    pub title: String,
+    /// Whether the focused pane is zoomed to fill the window.
+    #[serde(default)]
+    pub zoomed: bool,
 }
 
 /// A visible pane and where to draw it.
@@ -56,7 +62,16 @@ pub struct PaneView {
     pub rect: Rect,
     /// Whether the pane has input focus.
     pub focused: bool,
+    /// Terminal title reported by the pane via OSC 0/2, if non-empty.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Working directory of the pane (initial or via OSC 7), if known.
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
+
+/// Alias for [`PaneView`] with pane metadata (`title`, `cwd`).
+pub type PaneInfo = PaneView;
 
 /// Everything a client needs to draw the attached session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +85,7 @@ pub struct View {
 }
 
 /// A tmux-style command applied to the attached session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MuxCommand {
     /// Split the focused pane side by side (`%`).
     SplitHorizontal,
@@ -86,8 +101,20 @@ pub enum MuxCommand {
     NextWindow,
     /// Previous window (`p`).
     PrevWindow,
+    /// Select a window by 0-based index (`0`-`9`).
+    SelectWindow(usize),
+    /// Rename the active window (`,`).
+    RenameWindow(String),
+    /// Toggle zoom on the focused pane (`z`).
+    ZoomPane,
+    /// Swap the focused pane with the adjacent pane in `Dir`.
+    SwapPane(Dir),
     /// Kill the focused pane (`x`).
     KillPane,
+    /// Kill the active window and all its panes (`&`).
+    KillWindow,
+    /// Request scrollback history lines for a pane.
+    GetScrollback(PaneId),
     /// Detach the client (`d`).
     Detach,
 }
@@ -96,6 +123,27 @@ pub enum MuxCommand {
 struct Window {
     layout: Layout,
     focused: PaneId,
+    title: String,
+    zoomed: bool,
+}
+
+impl Window {
+    fn new(pane: PaneId) -> Self {
+        Self {
+            layout: Layout::Pane(pane),
+            focused: pane,
+            title: String::new(),
+            zoomed: false,
+        }
+    }
+
+    fn pane_rects(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        if self.zoomed {
+            vec![(self.focused, area)]
+        } else {
+            self.layout.rects(area)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -121,7 +169,7 @@ impl Session {
 /// ```no_run
 /// use rushy_pty::{PaneCommand, SessionManager};
 /// # fn main() -> rushy_pty::Result<()> {
-/// let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+/// let (tx, _rx) = tokio::sync::mpsc::channel(1024);
 /// let mut mgr = SessionManager::new(PaneCommand::new("/bin/sh"), tx, (80, 24));
 /// let id = mgr.create_session("work")?;
 /// mgr.attach(id)?;
@@ -132,7 +180,7 @@ impl Session {
 #[derive(Debug)]
 pub struct SessionManager {
     command: PaneCommand,
-    events: UnboundedSender<PaneEvent>,
+    events: Sender<PaneEvent>,
     sessions: BTreeMap<SessionId, Session>,
     panes: BTreeMap<PaneId, Pane>,
     attached: Option<SessionId>,
@@ -142,10 +190,10 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    /// A manager whose panes run `command`, reporting output on `events`.
+    /// A manager whose panes run `command`, reporting output on bounded `events`.
     /// `size` is the pane area as `(cols, rows)`.
     #[must_use]
-    pub fn new(command: PaneCommand, events: UnboundedSender<PaneEvent>, size: (u16, u16)) -> Self {
+    pub fn new(command: PaneCommand, events: Sender<PaneEvent>, size: (u16, u16)) -> Self {
         Self {
             command,
             events,
@@ -222,10 +270,7 @@ impl SessionManager {
             Session {
                 id,
                 name,
-                windows: vec![Window {
-                    layout: Layout::Pane(pane),
-                    focused: pane,
-                }],
+                windows: vec![Window::new(pane)],
                 active: 0,
             },
         );
@@ -331,7 +376,7 @@ impl SessionManager {
         else {
             return Ok(());
         };
-        for (id, rect) in w.layout.rects(area) {
+        for (id, rect) in w.pane_rects(area) {
             if let Some(p) = self.panes.get_mut(&id) {
                 let inner = rect.inner();
                 p.resize(inner.width, inner.height)?;
@@ -368,6 +413,12 @@ impl SessionManager {
         self.panes.get(&id)
     }
 
+    /// Scrollback history lines (oldest first) for `id`, if it exists.
+    #[must_use]
+    pub fn scrollback(&self, id: PaneId) -> Option<Vec<String>> {
+        self.panes.get(&id).map(Pane::scrollback)
+    }
+
     /// Session that owns `pane`.
     #[must_use]
     pub fn session_of(&self, pane: PaneId) -> Option<SessionId> {
@@ -388,20 +439,26 @@ impl SessionManager {
                 .windows
                 .iter()
                 .enumerate()
-                .map(|(index, w)| WindowInfo {
+                .map(|(index, win)| WindowInfo {
                     index,
                     active: index == s.active,
-                    panes: w.layout.panes().len(),
+                    panes: win.layout.panes().len(),
+                    title: win.title.clone(),
+                    zoomed: win.zoomed,
                 })
                 .collect(),
             panes: w
-                .layout
-                .rects(self.area())
+                .pane_rects(self.area())
                 .into_iter()
-                .map(|(id, rect)| PaneView {
-                    id,
-                    rect,
-                    focused: id == w.focused,
+                .map(|(id, rect)| {
+                    let pane = self.panes.get(&id);
+                    PaneView {
+                        id,
+                        rect,
+                        focused: id == w.focused,
+                        title: pane.and_then(Pane::title),
+                        cwd: pane.and_then(Pane::cwd),
+                    }
                 })
                 .collect(),
         })
@@ -417,38 +474,13 @@ impl SessionManager {
         let sid = self.attached.ok_or(Error::NotAttached)?;
         let area = self.area();
         match cmd {
-            MuxCommand::SplitHorizontal | MuxCommand::SplitVertical => {
-                let axis = if cmd == MuxCommand::SplitHorizontal {
-                    Axis::Horizontal
-                } else {
-                    Axis::Vertical
-                };
-                let rect = self
-                    .sessions
-                    .get(&sid)
-                    .and_then(Session::window)
-                    .and_then(|w| {
-                        w.layout
-                            .rects(area)
-                            .into_iter()
-                            .find(|(id, _)| *id == w.focused)
-                    })
-                    .map_or(area, |(_, r)| r);
-                let half = match axis {
-                    Axis::Horizontal => Rect::new(0, 0, rect.width / 2, rect.height),
-                    Axis::Vertical => Rect::new(0, 0, rect.width, rect.height / 2),
-                };
-                let new = self.spawn_pane(half)?;
-                if let Some(w) = self.sessions.get_mut(&sid).and_then(Session::window_mut) {
-                    w.layout.split(w.focused, axis, new);
-                    w.focused = new;
-                }
-            }
+            MuxCommand::SplitHorizontal => self.split_focused(sid, area, Axis::Horizontal)?,
+            MuxCommand::SplitVertical => self.split_focused(sid, area, Axis::Vertical)?,
             MuxCommand::Focus(dir) => {
-                if let Some(w) = self.sessions.get_mut(&sid).and_then(Session::window_mut) {
-                    if let Some(next) = neighbor(&w.layout.rects(area), w.focused, dir) {
-                        w.focused = next;
-                    }
+                if let Some(w) = self.sessions.get_mut(&sid).and_then(Session::window_mut)
+                    && let Some(next) = neighbor(&w.pane_rects(area), w.focused, dir)
+                {
+                    w.focused = next;
                 }
             }
             MuxCommand::Resize(dir) => {
@@ -460,10 +492,7 @@ impl SessionManager {
             MuxCommand::NewWindow => {
                 let pane = self.spawn_pane(area)?;
                 if let Some(s) = self.sessions.get_mut(&sid) {
-                    s.windows.push(Window {
-                        layout: Layout::Pane(pane),
-                        focused: pane,
-                    });
+                    s.windows.push(Window::new(pane));
                     s.active = s.windows.len() - 1;
                 }
             }
@@ -477,14 +506,87 @@ impl SessionManager {
                     };
                 }
             }
+            MuxCommand::SelectWindow(idx) => {
+                if let Some(s) = self.sessions.get_mut(&sid)
+                    && idx < s.windows.len()
+                {
+                    s.active = idx;
+                }
+            }
+            MuxCommand::RenameWindow(title) => {
+                if let Some(w) = self.sessions.get_mut(&sid).and_then(Session::window_mut) {
+                    w.title = title;
+                }
+            }
+            MuxCommand::ZoomPane => {
+                if let Some(w) = self.sessions.get_mut(&sid).and_then(Session::window_mut) {
+                    w.zoomed = !w.zoomed;
+                }
+            }
+            MuxCommand::SwapPane(dir) => {
+                if let Some(w) = self.sessions.get_mut(&sid).and_then(Session::window_mut) {
+                    w.zoomed = false;
+                    if let Some(target) = neighbor(&w.layout.rects(area), w.focused, dir) {
+                        w.layout.swap(w.focused, target);
+                    }
+                }
+            }
             MuxCommand::KillPane => {
                 if let Some(id) = self.focused() {
                     self.remove_pane(id);
                 }
             }
+            MuxCommand::KillWindow => self.kill_active_window(sid),
+            MuxCommand::GetScrollback(_) => return Ok(()),
             MuxCommand::Detach => return self.detach(),
         }
         self.relayout()
+    }
+
+    fn split_focused(&mut self, sid: SessionId, area: Rect, axis: Axis) -> Result<()> {
+        let rect = self
+            .sessions
+            .get(&sid)
+            .and_then(Session::window)
+            .and_then(|w| {
+                w.layout
+                    .rects(area)
+                    .into_iter()
+                    .find(|(id, _)| *id == w.focused)
+            })
+            .map_or(area, |(_, r)| r);
+        let half = match axis {
+            Axis::Horizontal => Rect::new(0, 0, rect.width / 2, rect.height),
+            Axis::Vertical => Rect::new(0, 0, rect.width, rect.height / 2),
+        };
+        let new = self.spawn_pane(half)?;
+        if let Some(w) = self.sessions.get_mut(&sid).and_then(Session::window_mut) {
+            w.zoomed = false;
+            w.layout.split(w.focused, axis, new);
+            w.focused = new;
+        }
+        Ok(())
+    }
+
+    fn kill_active_window(&mut self, sid: SessionId) {
+        let Some(s) = self.sessions.get_mut(&sid) else {
+            return;
+        };
+        if s.active >= s.windows.len() {
+            return;
+        }
+        let removed = s.windows.remove(s.active);
+        for p in removed.layout.panes() {
+            self.panes.remove(&p);
+        }
+        if s.windows.is_empty() {
+            self.sessions.remove(&sid);
+            if self.attached == Some(sid) {
+                self.attached = None;
+            }
+        } else {
+            s.active = s.active.min(s.windows.len() - 1);
+        }
     }
 
     /// Removes a pane (after its process exits or on `kill-pane`). Empty
@@ -510,7 +612,13 @@ impl SessionManager {
                 } else {
                     w.focused
                 };
-                windows.push(Window { layout, focused });
+                let zoomed = w.zoomed && w.focused != id && layout.panes().len() > 1;
+                windows.push(Window {
+                    layout,
+                    focused,
+                    title: w.title,
+                    zoomed,
+                });
             } else if index < s.active {
                 // A window before the active one closed: keep showing the
                 // same window, now one index lower.
@@ -528,22 +636,35 @@ impl SessionManager {
         let _ = self.relayout();
     }
 
-    /// Whether `pane` is in the active window of the attached session.
+    /// Whether `pane` is currently visible in the active window of the attached
+    /// session.
     #[must_use]
     pub fn is_visible(&self, pane: PaneId) -> bool {
         self.attached
             .and_then(|id| self.sessions.get(&id))
             .and_then(Session::window)
-            .is_some_and(|w| w.layout.contains(pane))
+            .is_some_and(|w| {
+                if w.zoomed {
+                    w.focused == pane
+                } else {
+                    w.layout.contains(pane)
+                }
+            })
     }
 
-    /// Panes of the active window in the attached session.
+    /// Panes currently visible in the active window of the attached session.
     #[must_use]
     pub fn visible_panes(&self) -> Vec<PaneId> {
         self.attached
             .and_then(|id| self.sessions.get(&id))
             .and_then(Session::window)
-            .map(|w| w.layout.panes())
+            .map(|w| {
+                if w.zoomed {
+                    vec![w.focused]
+                } else {
+                    w.layout.panes()
+                }
+            })
             .unwrap_or_default()
     }
 }

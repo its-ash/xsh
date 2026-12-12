@@ -1,7 +1,10 @@
 //! Provider-agnostic request and response types and the [`AiProvider`] trait.
 
+use std::ops::AddAssign;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 use crate::Result;
 
@@ -123,6 +126,50 @@ pub enum StopReason {
     Other,
 }
 
+/// Token counts reported by an AI provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    /// Prompt / input tokens.
+    pub input_tokens: u64,
+    /// Completion / output tokens.
+    pub output_tokens: u64,
+}
+
+impl TokenUsage {
+    /// Total tokens (`input_tokens + output_tokens`), saturating on overflow.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// Whether both token counts are zero.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.input_tokens == 0 && self.output_tokens == 0
+    }
+}
+
+impl AddAssign for TokenUsage {
+    fn add_assign(&mut self, rhs: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(rhs.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
+    }
+}
+
+/// Incremental event emitted during a streaming provider call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// A chunk of assistant text as soon as it arrives from the provider.
+    TextDelta(String),
+    /// The provider is retrying after a transient failure.
+    Retry {
+        /// 1-based retry attempt number.
+        attempt: u32,
+        /// Delay before the retry in milliseconds.
+        wait_ms: u64,
+    },
+}
+
 /// A completion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiResponse {
@@ -132,6 +179,9 @@ pub struct AiResponse {
     pub tool_calls: Vec<ToolCall>,
     /// Stop reason.
     pub stop: StopReason,
+    /// Token usage reported by the provider, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
 }
 
 /// A chat model backend.
@@ -139,6 +189,50 @@ pub struct AiResponse {
 pub trait AiProvider: Send + Sync {
     /// Runs one completion.
     async fn complete(&self, req: AiRequest) -> Result<AiResponse>;
+
+    /// Runs one completion, streaming text deltas to `on_delta` when `Some`.
+    ///
+    /// Providers that do not override this fall back to [`Self::complete`] and
+    /// emit the completed content as a single delta.
+    async fn complete_stream(
+        &self,
+        req: AiRequest,
+        on_delta: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<AiResponse> {
+        let res = self.complete(req).await?;
+        if let Some(tx) = on_delta
+            && !res.content.is_empty()
+        {
+            let _ = tx.send(res.content.clone());
+        }
+        Ok(res)
+    }
+
+    /// Runs one completion, emitting both text deltas and retry notifications
+    /// to `on_event` when `Some`.
+    async fn complete_events(
+        &self,
+        req: AiRequest,
+        on_event: Option<mpsc::UnboundedSender<StreamEvent>>,
+    ) -> Result<AiResponse> {
+        match on_event {
+            None => self.complete_stream(req, None).await,
+            Some(tx) => {
+                let (dtx, mut drx) = mpsc::unbounded_channel();
+                let fwd = tokio::spawn(async move {
+                    while let Some(chunk) = drx.recv().await {
+                        if tx.send(StreamEvent::TextDelta(chunk)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let res = self.complete_stream(req, Some(dtx)).await;
+                let _ = fwd.await;
+                res
+            }
+        }
+    }
+
     /// Provider name, such as `openai`.
     fn name(&self) -> &str;
 }

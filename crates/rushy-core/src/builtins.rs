@@ -3,12 +3,21 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::jobs::{JobInfo, JobState, JobTable};
+use rustix::fs::Mode;
+use rustix::process::{
+    Signal, kill_current_process_group, kill_process, kill_process_group,
+    test_kill_current_process_group, test_kill_process, test_kill_process_group,
+};
+
+use crate::exec::{drain_readers, exit_code};
+use crate::jobs::{JobInfo, JobState, JobTable, WaitOutcome};
 use crate::parser::is_var_name;
-use crate::state::{SET_OPTIONS, SHOPT_OPTIONS, ShellState};
+use crate::state::{ArrayKind, SET_OPTIONS, SHOPT_OPTIONS, ShellState, parse_signal};
 use crate::test::{self, Tok};
 
 /// Built-in command names with one-line usage descriptions.
+///
+/// Kept sorted alphabetically for binary search in [`is_builtin`].
 pub const BUILTINS: &[(&str, &str)] = &[
     (".", "run a file in this shell: . file [args]"),
     (":", "do nothing and succeed"),
@@ -26,35 +35,52 @@ pub const BUILTINS: &[(&str, &str)] = &[
         "run a command, not a function: command [-v|-V] name [args]",
     ),
     ("continue", "start the next loop pass: continue [n]"),
+    (
+        "declare",
+        "declare variables and attributes: declare [-aAirxgp] [name[=value] ...]",
+    ),
     ("dirs", "show the directory stack: dirs [-c|-p|-v]"),
-    ("disown", "forget a job: disown [-a] [%job ...]"),
+    (
+        "disown",
+        "forget or protect a job: disown [-ahr] [%job ...]",
+    ),
     ("echo", "print arguments: echo [-neE] [arg ...]"),
     ("eval", "run arguments as a command: eval [arg ...]"),
     (
         "exec",
-        "replace the shell with a command: exec command [args]",
+        "replace the shell or apply redirections: exec [command [args]]",
     ),
     ("exit", "exit the shell: exit [status]"),
     ("export", "set or list variables: export [NAME[=value] ...]"),
     ("false", "do nothing and fail"),
     ("fg", "resume a job and wait for it: fg [%job]"),
     ("getopts", "parse options: getopts optstring name [arg ...]"),
+    (
+        "hash",
+        "remember or forget command paths: hash [-r|-d] [name ...]",
+    ),
     ("help", "list built-in commands: help [name ...]"),
     ("history", "list or clear history: history [-c] [count]"),
-    ("jobs", "list background jobs"),
+    ("jobs", "list background jobs: jobs [-lprs] [%job ...]"),
     (
         "kill",
         "signal jobs or processes: kill [-SIGNAL] %job|pid ...",
     ),
     ("let", "evaluate arithmetic: let expr ..."),
-    ("local", "make function variables: local NAME[=value] ..."),
+    (
+        "local",
+        "make function variables: local [-aAirx] NAME[=value] ...",
+    ),
     ("popd", "leave a pushed directory: popd [+N]"),
-    ("printf", "print formatted text: printf format [args]"),
+    (
+        "printf",
+        "print formatted text: printf [-v var] format [args]",
+    ),
     ("pushd", "push a directory and change to it: pushd [dir|+N]"),
     ("pwd", "print the working directory"),
     (
         "read",
-        "read a line into variables: read [-r] [-p prompt] [-d delim] [name ...]",
+        "read a line into variables: read [-rs] [-p prompt] [-d delim] [-n chars] [-t secs] [-a arr] [name ...]",
     ),
     (
         "readonly",
@@ -75,6 +101,10 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ),
     ("true", "do nothing and succeed"),
     ("type", "describe commands: type [-afptP] name ..."),
+    (
+        "typeset",
+        "declare variables and attributes: typeset [-aAirxgp] [name[=value] ...]",
+    ),
     ("ulimit", "show resource limits: ulimit [-a|-n|...]"),
     ("umask", "show or set the file mode mask: umask [-S] [mode]"),
     ("unalias", "remove aliases: unalias [-a] name ..."),
@@ -82,14 +112,14 @@ pub const BUILTINS: &[(&str, &str)] = &[
         "unset",
         "remove variables or functions: unset [-fv] NAME ...",
     ),
-    ("wait", "wait for jobs: wait [%job|pid ...]"),
+    ("wait", "wait for jobs: wait [-n] [%job|pid ...]"),
     ("which", "locate commands: which [-a] name ..."),
 ];
 
 /// Reserved words, for `type`.
 pub const KEYWORDS: &[&str] = &[
     "!", "[[", "]]", "{", "}", "case", "do", "done", "elif", "else", "esac", "fi", "for",
-    "function", "if", "in", "then", "until", "while",
+    "function", "if", "in", "select", "then", "time", "until", "while",
 ];
 
 const SIGNALS: &[(u32, &str)] = &[
@@ -171,18 +201,22 @@ pub(crate) fn run_sync(
         ":" | "true" => Output::default(),
         "false" => Output::status(1),
         "alias" => alias(args, state),
+        "bg" => bg(args, jobs),
+        "declare" | "typeset" => declare_cmd(args, state, false),
         "dirs" => dirs(args, state),
         "disown" => disown(args, jobs),
         "echo" => echo(args),
         "exit" => exit(args, state),
         "export" => export(args, state),
         "getopts" => getopts(args, state),
+        "hash" => hash_cmd(args, state),
         "let" => let_cmd(args, state),
         "readonly" => readonly(args, state),
         "help" => help(args),
         "history" => history(args, state),
-        "jobs" => list_jobs(jobs),
-        "printf" => printf(args),
+        "jobs" => list_jobs(args, jobs),
+        "kill" => kill(args, jobs),
+        "printf" => printf(args, state),
         "pwd" if physical_flag(args) => match std::fs::canonicalize(state.cwd()) {
             Ok(p) => Output::out(format!("{}\n", p.display())),
             Err(e) => Output::fail(1, format!("pwd: {e}")),
@@ -198,6 +232,7 @@ pub(crate) fn run_sync(
         },
         "trap" => trap(args, state),
         "type" => type_cmd(args, state),
+        "umask" => umask(args, state),
         "unalias" => unalias(args, state),
         "unset" => unset(args, state),
         "which" => which(args, state),
@@ -215,14 +250,11 @@ pub(crate) async fn run(
         return out;
     }
     match name {
-        "bg" => bg(args, jobs).await,
         "cd" => cd(args, state).await,
-        "fg" => fg(args, &state.foreground(), jobs).await,
-        "kill" => kill(args, state, jobs).await,
+        "fg" => fg(args, state, jobs).await,
         "popd" => popd(args, state).await,
         "pushd" => pushd(args, state).await,
         "ulimit" => ulimit(args, state).await,
-        "umask" => umask(args, state).await,
         "wait" => wait(args, jobs).await,
         _ => Output::fail(127, format!("xsh: {name}: not a built-in")),
     }
@@ -517,8 +549,11 @@ fn export(args: &[String], state: &mut ShellState) -> Output {
     let names: Vec<&String> = args.iter().filter(|a| *a != "-n" && *a != "-p").collect();
     if names.is_empty() {
         let mut out = String::new();
-        for (k, v) in state.env_vars() {
-            let _ = writeln!(out, "export {k}={}", quote(v));
+        let vars = state.merged_vars();
+        for (k, v) in &vars {
+            if state.is_exported(k) {
+                let _ = writeln!(out, "export {k}={}", quote(v));
+            }
         }
         return Output::out(out);
     }
@@ -543,6 +578,12 @@ fn export(args: &[String], state: &mut ShellState) -> Output {
     res
 }
 
+fn split_array_spec(spec: &str) -> Option<(&str, &str)> {
+    let (name, rest) = spec.split_once('[')?;
+    let key = rest.strip_suffix(']')?;
+    (is_var_name(name) && !key.is_empty()).then_some((name, key))
+}
+
 fn unset(args: &[String], state: &mut ShellState) -> Output {
     let mut res = Output::default();
     let mut funcs = false;
@@ -553,16 +594,38 @@ fn unset(args: &[String], state: &mut ShellState) -> Output {
             _ if funcs => {
                 state.remove_function(a);
             }
-            _ if state.is_readonly(a) => {
-                res.error(1, format!("unset: {a}: cannot unset: readonly variable"));
-            }
-            _ if is_var_name(a) => {
-                if state.var(a).is_none() {
-                    state.remove_function(a);
+            _ => {
+                if let Some((name, raw_key)) = split_array_spec(a) {
+                    if state.is_readonly(name) {
+                        res.error(1, format!("unset: {name}: cannot unset: readonly variable"));
+                        continue;
+                    }
+                    let key = if matches!(state.array(name), Some(ArrayKind::Assoc(_))) {
+                        raw_key.to_owned()
+                    } else if raw_key == "@" || raw_key == "*" {
+                        state.unset_var(name);
+                        continue;
+                    } else {
+                        match crate::arith::eval(raw_key, state) {
+                            Ok(n) => n.to_string(),
+                            Err(e) => {
+                                res.error(1, format!("unset: {a}: {e}"));
+                                continue;
+                            }
+                        }
+                    };
+                    state.unset_array_elem(name, &key);
+                } else if state.is_readonly(a) {
+                    res.error(1, format!("unset: {a}: cannot unset: readonly variable"));
+                } else if is_var_name(a) {
+                    if state.var(a).is_none() && state.array(a).is_none() {
+                        state.remove_function(a);
+                    }
+                    state.unset_var(a);
+                } else {
+                    res.error(1, format!("unset: `{a}`: not a valid identifier"));
                 }
-                state.unset_var(a);
             }
-            _ => res.error(1, format!("unset: `{a}`: not a valid identifier")),
         }
     }
     res
@@ -602,6 +665,274 @@ fn readonly(args: &[String], state: &mut ShellState) -> Output {
             state.set_var(name, v);
         }
         state.set_readonly(name);
+    }
+    res
+}
+
+fn format_decl(name: &str, state: &ShellState) -> Option<String> {
+    let mut flags = String::new();
+    let arr = state.array(name);
+    let val = state.var(name);
+    if arr.is_none() && val.is_none() {
+        return None;
+    }
+    match arr {
+        Some(ArrayKind::Indexed(_)) => flags.push('a'),
+        Some(ArrayKind::Assoc(_)) => flags.push('A'),
+        None => {}
+    }
+    if state.is_integer(name) {
+        flags.push('i');
+    }
+    if state.is_readonly(name) {
+        flags.push('r');
+    }
+    if state.is_exported(name) {
+        flags.push('x');
+    }
+    let flag_str = if flags.is_empty() {
+        "--".to_owned()
+    } else {
+        format!("-{flags}")
+    };
+    match arr {
+        Some(ArrayKind::Indexed(m)) => {
+            let elems: Vec<String> = m
+                .iter()
+                .map(|(k, v)| format!("[{k}]={}", quote(v)))
+                .collect();
+            Some(format!("declare {flag_str} {name}=({})", elems.join(" ")))
+        }
+        Some(ArrayKind::Assoc(m)) => {
+            let elems: Vec<String> = m
+                .iter()
+                .map(|(k, v)| format!("[{}]={}", quote(k), quote(v)))
+                .collect();
+            Some(format!("declare {flag_str} {name}=({})", elems.join(" ")))
+        }
+        None => val.map(|v| format!("declare {flag_str} {name}={}", quote(v))),
+    }
+}
+
+/// `declare` / `typeset [-aAirxgp] [name[=value] ...]`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn declare_cmd(args: &[String], state: &mut ShellState, in_func: bool) -> Output {
+    let (mut indexed, mut assoc, mut global, mut print) = (false, false, false, false);
+    let (mut int_opt, mut exp_opt, mut ro) = (None, None, false);
+    let mut items = Vec::new();
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if a == "--" {
+            items.extend(
+                args.get(i + 1..)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(String::as_str),
+            );
+            break;
+        }
+        if (a.starts_with('-') || a.starts_with('+')) && a.len() >= 2 && items.is_empty() {
+            let on = a.starts_with('-');
+            for c in a.chars().skip(1) {
+                match c {
+                    'a' if on => indexed = true,
+                    'A' if on => assoc = true,
+                    'i' => int_opt = Some(on),
+                    'r' if on => ro = true,
+                    'x' => exp_opt = Some(on),
+                    'g' if on => global = true,
+                    'p' if on => print = true,
+                    _ => return Output::fail(2, format!("declare: {a}: invalid option")),
+                }
+            }
+            i += 1;
+            continue;
+        }
+        items.push(a.as_str());
+        i += 1;
+    }
+    if print
+        || (items.is_empty() && !indexed && !assoc && int_opt.is_none() && exp_opt.is_none() && !ro)
+    {
+        let mut res = Output::default();
+        if items.is_empty() {
+            let mut names: std::collections::BTreeSet<String> =
+                state.merged_vars().into_keys().collect();
+            names.extend(state.merged_arrays().into_keys());
+            for name in names {
+                if let Some(line) = format_decl(&name, state) {
+                    let _ = writeln!(res.stdout, "{line}");
+                }
+            }
+        } else {
+            for name in items {
+                match format_decl(name, state) {
+                    Some(line) => {
+                        let _ = writeln!(res.stdout, "{line}");
+                    }
+                    None => res.error(1, format!("declare: {name}: not found")),
+                }
+            }
+        }
+        return res;
+    }
+    let mut res = Output::default();
+    for item in items {
+        let (lhs, append, rhs) = if let Some((l, r)) = item.split_once("+=") {
+            (l, true, Some(r))
+        } else if let Some((l, r)) = item.split_once('=') {
+            (l, false, Some(r))
+        } else {
+            (item, false, None)
+        };
+        let (name, key_opt) = if let Some((n, k)) = split_array_spec(lhs) {
+            (n, Some(k))
+        } else {
+            (lhs, None)
+        };
+        if !is_var_name(name) {
+            res.error(1, format!("declare: `{item}': not a valid identifier"));
+            continue;
+        }
+        if in_func && !global {
+            state.make_local(name);
+            if rhs.is_none() && !indexed && !assoc && state.var(name).is_none() {
+                state.clear_var(name);
+            }
+        }
+        if indexed {
+            state.ensure_indexed_array(name);
+        } else if assoc {
+            state.ensure_assoc_array(name);
+        }
+        if let Some(on) = int_opt {
+            state.set_integer(name, on);
+        }
+        if let Some(on) = exp_opt {
+            state.set_exported(name, on);
+        }
+        if let Some(raw_val) = rhs {
+            if state.is_readonly(name) {
+                res.error(1, format!("declare: {name}: readonly variable"));
+                continue;
+            }
+            let val = if state.is_integer(name) {
+                if append {
+                    let cur = crate::arith::eval(name, state).unwrap_or(0);
+                    match crate::arith::eval(raw_val, state) {
+                        Ok(n) => cur.wrapping_add(n).to_string(),
+                        Err(e) => {
+                            res.error(1, format!("declare: {e}"));
+                            continue;
+                        }
+                    }
+                } else {
+                    match crate::arith::eval(raw_val, state) {
+                        Ok(n) => n.to_string(),
+                        Err(e) => {
+                            res.error(1, format!("declare: {e}"));
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                raw_val.to_owned()
+            };
+            if let Some(k) = key_opt {
+                if matches!(state.array(name), Some(ArrayKind::Assoc(_))) {
+                    let next = if append && !state.is_integer(name) {
+                        format!("{}{val}", state.get_assoc_elem(name, k).unwrap_or_default())
+                    } else {
+                        val
+                    };
+                    state.set_assoc_elem(name, k.to_owned(), next);
+                } else {
+                    match crate::arith::eval(k, state).and_then(|n| {
+                        usize::try_from(n).map_err(|_| format!("{name}: bad array subscript"))
+                    }) {
+                        Ok(idx) => {
+                            let next = if append && !state.is_integer(name) {
+                                format!(
+                                    "{}{val}",
+                                    state
+                                        .get_indexed_elem(name, i64::try_from(idx).unwrap_or(0))
+                                        .unwrap_or_default()
+                                )
+                            } else {
+                                val
+                            };
+                            state.set_indexed_elem(name, idx, next);
+                        }
+                        Err(e) => {
+                            res.error(1, format!("declare: {e}"));
+                            continue;
+                        }
+                    }
+                }
+            } else if append && !state.is_integer(name) {
+                state.append_var_str(name, &val);
+            } else {
+                state.set_var_str(name, &val);
+            }
+        }
+        if ro {
+            state.set_readonly(name);
+        }
+    }
+    res
+}
+
+/// `hash [-r] [-d name ...] [name ...]`: command path cache control.
+fn hash_cmd(args: &[String], state: &mut ShellState) -> Output {
+    if args.is_empty() {
+        let mut entries: Vec<(&String, &PathBuf)> = state.hash_entries().collect();
+        if entries.is_empty() {
+            return Output::out("hash: hash table empty\n".to_owned());
+        }
+        entries.sort_by_key(|(a, _)| *a);
+        let mut out = String::new();
+        for (name, path) in entries {
+            let _ = writeln!(out, "{name}={}", path.display());
+        }
+        return Output::out(out);
+    }
+    let mut delete = false;
+    let mut clear = false;
+    let mut names = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-r" => clear = true,
+            "-d" => delete = true,
+            "-l" | "-t" => {}
+            s if s.starts_with('-') && names.is_empty() => {
+                return Output::fail(2, format!("hash: {s}: invalid option"));
+            }
+            _ => names.push(a.as_str()),
+        }
+    }
+    if clear {
+        state.hash_clear();
+        if names.is_empty() {
+            return Output::default();
+        }
+    }
+    let mut res = Output::default();
+    if delete {
+        for n in names {
+            if !state.hash_remove(n) {
+                res.error(1, format!("hash: {n}: not found"));
+            }
+        }
+        return res;
+    }
+    for n in names {
+        if is_builtin(n) {
+            continue;
+        }
+        match find_program_first(n, state) {
+            Some(p) => state.hash_insert(n.to_owned(), p),
+            None => res.error(1, format!("hash: {n}: not found")),
+        }
     }
     res
 }
@@ -794,56 +1125,105 @@ fn history(args: &[String], state: &mut ShellState) -> Output {
     Output::out(out)
 }
 
-fn render_job(out: &mut String, job: &JobInfo) {
+fn render_job(out: &mut String, job: &JobInfo, long: bool, pids_only: bool) {
+    if pids_only {
+        if let Some(pid) = job.pgid.or_else(|| job.pids.first().copied()) {
+            let _ = writeln!(out, "{pid}");
+        }
+        return;
+    }
     let state = match job.state {
         JobState::Running => "Running".to_owned(),
         JobState::Stopped => "Stopped".to_owned(),
         JobState::Done(0) => "Done".to_owned(),
         JobState::Done(c) => format!("Exit {c}"),
     };
-    let _ = writeln!(out, "[{}]  {state:<10}{}", job.id, job.command);
+    if long {
+        let pid = job
+            .pgid
+            .or_else(|| job.pids.first().copied())
+            .map_or_else(String::new, |p| p.to_string());
+        let _ = writeln!(out, "[{}]  {pid:<6} {state:<10}{}", job.id, job.command);
+    } else {
+        let _ = writeln!(out, "[{}]  {state:<10}{}", job.id, job.command);
+    }
 }
 
-fn list_jobs(jobs: &mut JobTable) -> Output {
+fn list_jobs(args: &[String], jobs: &mut JobTable) -> Output {
+    let (mut long, mut pids_only, mut running_only, mut stopped_only) =
+        (false, false, false, false);
+    let mut specs = Vec::new();
+    for a in args {
+        if a.starts_with('-') && a.len() >= 2 && specs.is_empty() {
+            if a == "--" {
+                continue;
+            }
+            for c in a.chars().skip(1) {
+                match c {
+                    'l' => long = true,
+                    'p' => pids_only = true,
+                    'r' => running_only = true,
+                    's' => stopped_only = true,
+                    _ => return Output::fail(2, format!("jobs: -{c}: invalid option")),
+                }
+            }
+        } else {
+            specs.push(a.as_str());
+        }
+    }
+    let mut res = Output::default();
+    let filter_ids: Option<Vec<usize>> = if specs.is_empty() {
+        None
+    } else {
+        let mut ids = Vec::new();
+        for s in specs {
+            match jobs.resolve(Some(s)) {
+                Some(id) => ids.push(id),
+                None => res.error(1, format!("jobs: {s}: no such job")),
+            }
+        }
+        Some(ids)
+    };
     let mut all = jobs.reap();
     all.extend(jobs.list());
     all.sort_by_key(|j| j.id);
-    let mut out = String::new();
     for job in &all {
-        render_job(&mut out, job);
+        if let Some(ids) = &filter_ids
+            && !ids.contains(&job.id)
+        {
+            continue;
+        }
+        if running_only && !matches!(job.state, JobState::Running) {
+            continue;
+        }
+        if stopped_only && !matches!(job.state, JobState::Stopped) {
+            continue;
+        }
+        render_job(&mut res.stdout, job, long, pids_only);
     }
-    Output::out(out)
+    res
 }
 
-/// Sends `SIGCONT` to the processes of a job.
-async fn resume(jobs: &JobTable, id: usize) {
-    let pids: Vec<String> = jobs.pids(id).iter().map(u32::to_string).collect();
-    if !pids.is_empty() {
-        let _ = tokio::process::Command::new("kill")
-            .arg("-CONT")
-            .args(&pids)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
-    }
+/// Sends `SIGCONT` directly to a job's process group (or processes).
+fn resume(jobs: &mut JobTable, id: usize) {
+    let _ = jobs.signal_job(id, Some(Signal::CONT));
+    jobs.set_running(id);
 }
 
-async fn bg(args: &[String], jobs: &mut JobTable) -> Output {
+fn bg(args: &[String], jobs: &mut JobTable) -> Output {
     let Some(id) = jobs.resolve(args.first().map(String::as_str)) else {
         return Output::fail(1, "bg: no such job");
     };
-    resume(jobs, id).await;
-    jobs.set_running(id);
+    resume(jobs, id);
     Output::out(format!(
         "[{id}] {} &\n",
         jobs.command(id).unwrap_or_default()
     ))
 }
 
-/// Resumes a job and waits for it. The command is printed first, as in
-/// bash, because the job may run for a long time.
-async fn fg(args: &[String], fgh: &crate::ForegroundHandle, jobs: &mut JobTable) -> Output {
+/// Resumes a job in the foreground, transfers terminal control when job
+/// control is active, and waits for it to finish or stop again.
+async fn fg(args: &[String], state: &mut ShellState, jobs: &mut JobTable) -> Output {
     let Some(id) = jobs.resolve(args.first().map(String::as_str)) else {
         return Output::fail(1, "fg: no such job");
     };
@@ -854,32 +1234,80 @@ async fn fg(args: &[String], fgh: &crate::ForegroundHandle, jobs: &mut JobTable)
         let _ = writeln!(out, "{cmd}");
         let _ = out.flush();
     }
-    resume(jobs, id).await;
-    match jobs.wait(id, fgh).await {
-        Ok(Some((_, 148))) => Output::fail(148, format!("\n[{id}]+  Stopped    {cmd}")),
-        Ok(Some((_, status))) => Output::status(status),
+    let pgid = jobs.pgid(id);
+    let jc = state.job_control();
+    let interactive = state.interactive();
+    // Transfer terminal foreground before sending SIGCONT so a resumed job
+    // that immediately reads/writes the terminal does not receive SIGTTIN/TTOU,
+    // and hold the guard across `jobs.wait` so there is no ownership gap.
+    let tty_guard = crate::jobs::TerminalGuard::transfer(jc, interactive, pgid);
+    resume(jobs, id);
+    let fgh = state.foreground();
+    let waited = jobs.wait(id, &fgh, false, false).await;
+    drop(tty_guard);
+    match waited {
+        Ok(Some(WaitOutcome::Stopped { command, status })) => {
+            Output::fail(status, format!("\n[{id}]+  Stopped    {command}"))
+        }
+        Ok(Some(WaitOutcome::Finished { status, readers })) => {
+            drain_readers(readers, state).await;
+            Output::status(status)
+        }
         Ok(None) => Output::fail(1, "fg: no such job"),
         Err(e) => Output::fail(1, format!("fg: {e}")),
     }
 }
 
 fn disown(args: &[String], jobs: &mut JobTable) -> Output {
-    if args.iter().any(|a| a == "-a") {
+    let (mut all, mut nohup, mut running_only) = (false, false, false);
+    let mut specs: Vec<&str> = Vec::new();
+    for a in args {
+        if a.starts_with('-') && a.len() >= 2 && specs.is_empty() {
+            if a == "--" {
+                continue;
+            }
+            for c in a.chars().skip(1) {
+                match c {
+                    'a' => all = true,
+                    'h' => nohup = true,
+                    'r' => running_only = true,
+                    _ => return Output::fail(2, format!("disown: -{c}: invalid option")),
+                }
+            }
+        } else {
+            specs.push(a.as_str());
+        }
+    }
+    if all || (running_only && specs.is_empty()) {
         for id in jobs.ids() {
-            jobs.remove(id);
+            if running_only && !jobs.is_running(id) {
+                continue;
+            }
+            if nohup {
+                jobs.set_nohup(id);
+            } else {
+                jobs.remove(id);
+            }
         }
         return Output::default();
     }
-    let specs: Vec<Option<&str>> = if args.is_empty() {
+    let targets: Vec<Option<&str>> = if specs.is_empty() {
         vec![None]
     } else {
-        args.iter().map(|a| Some(a.as_str())).collect()
+        specs.into_iter().map(Some).collect()
     };
     let mut res = Output::default();
-    for spec in specs {
+    for spec in targets {
         match jobs.resolve(spec) {
             Some(id) => {
-                jobs.remove(id);
+                if running_only && !jobs.is_running(id) {
+                    continue;
+                }
+                if nohup {
+                    jobs.set_nohup(id);
+                } else {
+                    jobs.remove(id);
+                }
             }
             None => res.error(
                 1,
@@ -890,18 +1318,51 @@ fn disown(args: &[String], jobs: &mut JobTable) -> Output {
     res
 }
 
-/// `wait` uses its own handle: background jobs run in their own process
-/// groups, so `Ctrl-Z` does not stop them.
+/// `wait [-n] [%job|pid ...]`.
 async fn wait(args: &[String], jobs: &mut JobTable) -> Output {
     let none = crate::ForegroundHandle::default();
-    if args.is_empty() {
+    let mut any_mode = false;
+    let mut targets = Vec::new();
+    for a in args {
+        if a == "-n" && targets.is_empty() {
+            any_mode = true;
+        } else if a == "--" && targets.is_empty() {
+            // End of options.
+        } else {
+            targets.push(a.as_str());
+        }
+    }
+    if any_mode {
+        let filter = if targets.is_empty() {
+            None
+        } else {
+            let mut ids = Vec::new();
+            for a in &targets {
+                let id = if a.starts_with('%') {
+                    jobs.resolve(Some(a))
+                } else {
+                    a.parse::<u32>().ok().and_then(|pid| jobs.by_pid(pid))
+                };
+                if let Some(id) = id {
+                    ids.push(id);
+                }
+            }
+            Some(ids)
+        };
+        return match jobs.wait_any(filter.as_deref()).await {
+            Ok(Some(code)) => Output::status(code),
+            Ok(None) => Output::status(127),
+            Err(e) => Output::fail(1, format!("wait: {e}")),
+        };
+    }
+    if targets.is_empty() {
         for id in jobs.ids() {
-            let _ = jobs.wait(id, &none).await;
+            let _ = jobs.wait(id, &none, false, false).await;
         }
         return Output::default();
     }
     let mut res = Output::default();
-    for a in args {
+    for a in targets {
         let id = if a.starts_with('%') {
             jobs.resolve(Some(a))
         } else {
@@ -911,8 +1372,12 @@ async fn wait(args: &[String], jobs: &mut JobTable) -> Output {
             res.error(127, format!("wait: {a}: no such job"));
             continue;
         };
-        match jobs.wait(id, &none).await {
-            Ok(Some((_, status))) => res.status = status,
+        match jobs.wait(id, &none, false, false).await {
+            Ok(Some(
+                WaitOutcome::Finished { status, .. } | WaitOutcome::Stopped { status, .. },
+            )) => {
+                res.status = status;
+            }
             Ok(None) => res.error(127, format!("wait: {a}: no such job")),
             Err(e) => res.error(1, format!("wait: {e}")),
         }
@@ -930,7 +1395,7 @@ async fn system(program: &str, args: &[String], state: &ShellState) -> Output {
         .await;
     match res {
         Ok(o) => Output {
-            status: o.status.code().unwrap_or(1),
+            status: exit_code(o.status),
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
             exit: None,
@@ -939,34 +1404,121 @@ async fn system(program: &str, args: &[String], state: &ShellState) -> Output {
     }
 }
 
-async fn kill(args: &[String], state: &ShellState, jobs: &mut JobTable) -> Output {
-    if args.is_empty() {
-        return Output::fail(2, "kill: usage: kill [-SIGNAL] %job|pid ...");
-    }
-    let mut targets = Vec::with_capacity(args.len());
-    let mut aborted = false;
-    for a in args {
-        if a.starts_with('%') {
-            let Some(id) = jobs.resolve(Some(a)) else {
-                return Output::fail(1, format!("kill: {a}: no such job"));
+fn kill_list(arg: Option<&str>) -> Output {
+    if let Some(arg) = arg {
+        if let Ok(n) = arg.parse::<u32>() {
+            let sig_num = if n > 128 { n - 128 } else { n };
+            return match SIGNALS.iter().find(|(k, _)| *k == sig_num) {
+                Some((_, name)) => Output::out(format!("{name}\n")),
+                None => Output::fail(1, format!("kill: {arg}: invalid signal specification")),
             };
-            let pids = jobs.pids(id);
-            if pids.is_empty() {
-                if jobs.abort_tasks(id) {
-                    aborted = true;
-                    continue;
-                }
-                return Output::fail(1, format!("kill: {a}: no such job"));
+        }
+        return match signal_name(arg).and_then(|s| SIGNALS.iter().find(|(_, n)| *n == s)) {
+            Some((num, _)) => Output::out(format!("{num}\n")),
+            None => Output::fail(1, format!("kill: {arg}: invalid signal specification")),
+        };
+    }
+    let mut out = String::new();
+    for (n, s) in SIGNALS {
+        let _ = writeln!(out, "{n:>2}) SIG{s}");
+    }
+    Output::out(out)
+}
+
+fn kill(args: &[String], jobs: &mut JobTable) -> Output {
+    if args.is_empty() {
+        return Output::fail(
+            2,
+            "kill: usage: kill [-s sigspec | -signum | -sigspec] [pid | jobspec] ... or kill -l [exitstatus]",
+        );
+    }
+    if args[0] == "-l" || args[0] == "-L" {
+        return kill_list(args.get(1).map(String::as_str));
+    }
+    let mut sig: Option<Signal> = Some(Signal::TERM);
+    let mut idx = 0;
+    if let Some(first) = args.first() {
+        if first == "-s" || first == "-n" {
+            let Some(spec) = args.get(1) else {
+                return Output::fail(2, format!("kill: {first}: option requires an argument"));
+            };
+            let Some(parsed) = parse_signal(spec) else {
+                return Output::fail(1, format!("kill: {spec}: invalid signal specification"));
+            };
+            sig = parsed.as_option();
+            idx = 2;
+        } else if first == "--" {
+            idx = 1;
+        } else if let Some(rest) = first.strip_prefix('-')
+            && !rest.is_empty()
+            && !rest.starts_with('-')
+        {
+            if let Some(parsed) = parse_signal(rest) {
+                sig = parsed.as_option();
+                idx = 1;
+            } else {
+                return Output::fail(1, format!("kill: {rest}: invalid signal specification"));
             }
-            targets.extend(pids.iter().map(u32::to_string));
-        } else {
-            targets.push(a.clone());
         }
     }
-    if aborted && targets.iter().all(|t| t.starts_with('-')) {
-        return Output::default();
+    if args.get(idx).is_some_and(|a| a == "--") {
+        idx += 1;
     }
-    system("kill", &targets, state).await
+    let targets = args.get(idx..).unwrap_or_default();
+    if targets.is_empty() {
+        return Output::fail(2, "kill: usage: kill [-SIGNAL] %job|pid ...");
+    }
+    let mut res = Output::default();
+    for a in targets {
+        if a.starts_with('%') {
+            let Some(id) = jobs.resolve(Some(a)) else {
+                res.error(1, format!("kill: {a}: no such job"));
+                continue;
+            };
+            if !jobs.signal_job(id, sig) {
+                res.error(1, format!("kill: {a}: no such job"));
+            }
+            continue;
+        }
+        let Ok(raw) = a.parse::<i32>() else {
+            res.error(
+                1,
+                format!("kill: {a}: arguments must be process or job IDs"),
+            );
+            continue;
+        };
+        let r = if raw > 0 {
+            let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+                res.error(1, format!("kill: ({raw}) - No such process"));
+                continue;
+            };
+            match sig {
+                Some(s) => kill_process(pid, s),
+                None => test_kill_process(pid),
+            }
+        } else if raw == 0 {
+            match sig {
+                Some(s) => kill_current_process_group(s),
+                None => test_kill_current_process_group(),
+            }
+        } else if raw < -1 {
+            let Some(pgid) = raw.checked_neg().and_then(rustix::process::Pid::from_raw) else {
+                res.error(1, format!("kill: ({raw}) - No such process"));
+                continue;
+            };
+            match sig {
+                Some(s) => kill_process_group(pgid, s),
+                None => test_kill_process_group(pgid),
+            }
+        } else {
+            res.error(1, "kill: (-1) - Operation not permitted");
+            continue;
+        };
+        if let Err(e) = r {
+            res.error(1, format!("kill: ({raw}) - {}", std::io::Error::from(e)));
+        }
+    }
+    res
 }
 
 fn help(args: &[String]) -> Output {
@@ -1222,14 +1774,26 @@ fn general_format(v: f64, prec: usize, alt: bool, upper: bool) -> String {
 }
 
 #[allow(clippy::too_many_lines)]
-fn printf(args: &[String]) -> Output {
-    let Some((fmt, rest)) = args.split_first() else {
-        return Output::fail(2, "printf: usage: printf format [arguments]");
+fn printf(args: &[String], state: &mut ShellState) -> Output {
+    let mut target_var: Option<&str> = None;
+    let mut idx = 0;
+    if args.get(idx).is_some_and(|a| a == "-v") {
+        let Some(var) = args.get(idx + 1) else {
+            return Output::fail(2, "printf: -v: option requires an argument");
+        };
+        target_var = Some(var.as_str());
+        idx += 2;
+    }
+    if args.get(idx).is_some_and(|a| a == "--") {
+        idx += 1;
+    }
+    let Some((fmt, rest)) = args.get(idx..).and_then(<[String]>::split_first) else {
+        return Output::fail(2, "printf: usage: printf [-v var] format [arguments]");
     };
     let fmt: Vec<char> = fmt.chars().collect();
     let mut res = Output::default();
     let mut ai = 0;
-    loop {
+    'outer: loop {
         let start_ai = ai;
         let mut used_conv = false;
         let mut i = 0;
@@ -1259,7 +1823,7 @@ fn printf(args: &[String]) -> Output {
                 let (s, stop) = unescape(&esc, false);
                 res.stdout.push_str(&s);
                 if stop {
-                    return res;
+                    break 'outer;
                 }
                 continue;
             }
@@ -1377,7 +1941,7 @@ fn printf(args: &[String]) -> Output {
                     let (s, stop) = unescape(&arg, true);
                     res.stdout.push_str(&pad(s, &spec, false));
                     if stop {
-                        return res;
+                        break 'outer;
                     }
                     continue;
                 }
@@ -1402,10 +1966,10 @@ fn printf(args: &[String]) -> Output {
                         'u' if v < 0 => u64::from_ne_bytes(v.to_ne_bytes()).to_string(),
                         _ => v.unsigned_abs().to_string(),
                     };
-                    if let Some(p) = spec.prec {
-                        if digits.len() < p {
-                            digits = format!("{}{digits}", "0".repeat(p - digits.len()));
-                        }
+                    if let Some(p) = spec.prec
+                        && digits.len() < p
+                    {
+                        digits = format!("{}{digits}", "0".repeat(p - digits.len()));
                     }
                     if spec.alt && conv == 'o' && !digits.starts_with('0') {
                         digits.insert(0, '0');
@@ -1450,14 +2014,37 @@ fn printf(args: &[String]) -> Output {
             break;
         }
     }
+    if let Some(var) = target_var {
+        let formatted = std::mem::take(&mut res.stdout);
+        if let Some((name, key)) = split_array_spec(var) {
+            if state.is_readonly(name) {
+                res.error(1, format!("printf: {name}: readonly variable"));
+            } else if matches!(state.array(name), Some(ArrayKind::Assoc(_))) {
+                state.set_assoc_elem(name, key.to_owned(), formatted);
+            } else {
+                match crate::arith::eval(key, state).and_then(|n| {
+                    usize::try_from(n).map_err(|_| format!("{name}: bad array subscript"))
+                }) {
+                    Ok(i) => state.set_indexed_elem(name, i, formatted),
+                    Err(e) => res.error(1, format!("printf: {e}")),
+                }
+            }
+        } else if !is_var_name(var) {
+            res.error(2, format!("printf: `{var}': not a valid identifier"));
+        } else if state.is_readonly(var) {
+            res.error(1, format!("printf: {var}: readonly variable"));
+        } else {
+            state.set_var_str(var, &formatted);
+        }
+    }
     res
 }
 
 fn set(args: &[String], state: &mut ShellState) -> Output {
     if args.is_empty() {
         let mut out = String::new();
-        for (k, v) in state.vars() {
-            let _ = writeln!(out, "{k}={}", quote_if_needed(v));
+        for (k, v) in state.merged_vars() {
+            let _ = writeln!(out, "{k}={}", quote_if_needed(&v));
         }
         return Output::out(out);
     }
@@ -1579,7 +2166,7 @@ fn shopt(args: &[String], state: &mut ShellState) -> Output {
 }
 
 fn test_cmd(args: &[String], state: &ShellState) -> Output {
-    let is_set = |n: &str| state.var(n).is_some();
+    let is_set = |n: &str| state.is_set_spec(n);
     let res = match args {
         [a] => test::eval(
             &[Tok::plain(a)],
@@ -1679,7 +2266,7 @@ fn trap(args: &[String], state: &mut ShellState) -> Output {
     res
 }
 
-fn is_executable(path: &Path) -> bool {
+pub(crate) fn is_executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -1687,6 +2274,28 @@ fn is_executable(path: &Path) -> bool {
         return false;
     }
     std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0
+}
+
+/// First executable named `name` on `PATH` (or `name` itself if it has a
+/// slash), short-circuiting as soon as a match is found.
+pub(crate) fn find_program_first(name: &str, state: &ShellState) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains('/') {
+        let p = state.resolve(name);
+        return is_executable(&p).then_some(p);
+    }
+    let path = state.var("PATH").unwrap_or_default();
+    std::env::split_paths(path)
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.join(name))
+        .find(|p| is_executable(p))
+}
+
+/// Whether any executable named `name` exists on `PATH`.
+pub(crate) fn has_program(name: &str, state: &ShellState) -> bool {
+    find_program_first(name, state).is_some()
 }
 
 /// Every executable named `name` on `PATH` (or `name` itself if it has a
@@ -1746,11 +2355,12 @@ fn type_cmd(args: &[String], state: &ShellState) -> Output {
         }
         let skip_path = !all && !found.is_empty() && !force_path;
         if !skip_path {
-            for p in find_programs(name, state) {
-                found.push(("file", p.display().to_string()));
-                if !all {
-                    break;
+            if all {
+                for p in find_programs(name, state) {
+                    found.push(("file", p.display().to_string()));
                 }
+            } else if let Some(p) = find_program_first(name, state) {
+                found.push(("file", p.display().to_string()));
             }
         }
         if found.is_empty() {
@@ -1798,13 +2408,14 @@ fn which(args: &[String], state: &ShellState) -> Output {
         if is_builtin(name) {
             lines.push(format!("{name}: shell built-in command"));
         }
-        if all || lines.is_empty() {
+        if all {
             for p in find_programs(name, state) {
                 lines.push(p.display().to_string());
-                if !all {
-                    break;
-                }
             }
+        } else if lines.is_empty()
+            && let Some(p) = find_program_first(name, state)
+        {
+            lines.push(p.display().to_string());
         }
         if lines.is_empty() {
             res.error(1, format!("{name} not found"));
@@ -1870,20 +2481,21 @@ fn parse_symbolic(spec: &str, mut mask: u32) -> Option<u32> {
     Some(mask)
 }
 
-async fn current_umask(state: &mut ShellState) -> u32 {
+fn current_umask(state: &mut ShellState) -> u32 {
     if let Some(m) = state.umask() {
         return m;
     }
-    let out = system("sh", &["-c".to_owned(), "umask".to_owned()], state).await;
-    let m = u32::from_str_radix(out.stdout.trim(), 8).unwrap_or(0o022);
+    let old = rustix::process::umask(Mode::empty());
+    let _ = rustix::process::umask(old);
+    let m = u32::from(old.bits()) & 0o777;
     state.set_umask(m);
     m
 }
 
-async fn umask(args: &[String], state: &mut ShellState) -> Output {
+fn umask(args: &[String], state: &mut ShellState) -> Output {
     let symbolic = args.iter().any(|a| a == "-S");
     let mode = args.iter().find(|a| *a != "-S" && *a != "-p");
-    let cur = current_umask(state).await;
+    let cur = current_umask(state);
     match mode {
         None => Output::out(if symbolic {
             format!("{}\n", symbolic_umask(cur))
@@ -1898,6 +2510,8 @@ async fn umask(args: &[String], state: &mut ShellState) -> Output {
             };
             match new {
                 Some(v) => {
+                    let bits = u16::try_from(v & 0o777).unwrap_or(0o022);
+                    let _ = rustix::process::umask(Mode::from_bits_truncate(bits));
                     state.set_umask(v);
                     Output::default()
                 }
@@ -1934,6 +2548,21 @@ mod tests {
     }
 
     #[test]
+    fn builtins_table_is_sorted() {
+        for pair in BUILTINS.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "BUILTINS not sorted: {} >= {}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        assert!(is_builtin("hash"));
+        assert!(is_builtin("declare"));
+        assert!(is_builtin("typeset"));
+    }
+
+    #[test]
     fn echo_handles_flags_and_escapes() {
         assert_eq!(echo(&args(&["a", "b"])).stdout, "a b\n");
         assert_eq!(echo(&args(&["-n", "a"])).stdout, "a");
@@ -1945,6 +2574,7 @@ mod tests {
 
     #[test]
     fn printf_formats() {
+        let mut s = st();
         for (a, want) in [
             (vec!["%s-%s\\n", "a", "b"], "a-b\n"),
             (vec!["%5s|%-5s|", "ab", "cd"], "   ab|cd   |"),
@@ -1967,18 +2597,22 @@ mod tests {
             (vec!["%q", "a b"], "'a b'"),
             (vec!["no args\\n"], "no args\n"),
         ] {
-            assert_eq!(printf(&args(&a)).stdout, want, "{a:?}");
+            assert_eq!(printf(&args(&a), &mut s).stdout, want, "{a:?}");
         }
-        assert_eq!(printf(&args(&["%d", "x"])).status, 1);
-        assert_eq!(printf(&[]).status, 2);
+        assert_eq!(printf(&args(&["%d", "x"]), &mut s).status, 1);
+        assert_eq!(printf(&[], &mut s).status, 2);
         assert_eq!(
-            printf(&args(&["%d", "-9223372036854775808"])).stdout,
+            printf(&args(&["%d", "-9223372036854775808"]), &mut s).stdout,
             "-9223372036854775808"
         );
         assert_eq!(
-            printf(&args(&["%999999999999s", "a"])).stdout.len(),
+            printf(&args(&["%999999999999s", "a"]), &mut s).stdout.len(),
             MAX_PRINTF_PAD
         );
+        let out = printf(&args(&["-v", "outvar", "%04d", "7"]), &mut s);
+        assert_eq!(out.status, 0);
+        assert!(out.stdout.is_empty());
+        assert_eq!(s.var("outvar"), Some("0007"));
     }
 
     #[test]
@@ -1990,8 +2624,8 @@ mod tests {
         assert!(!s.options().errexit);
         assert_eq!(s.positional(), ["a", "b"]);
         assert_eq!(set(&args(&["-o", "bogus"]), &mut s).status, 2);
-        shopt(&args(&["-s", "autocd", "nullglob"]), &mut s);
-        assert!(s.options().autocd && s.options().nullglob);
+        shopt(&args(&["-s", "autocd", "nullglob", "nocasematch"]), &mut s);
+        assert!(s.options().autocd && s.options().nullglob && s.options().nocasematch);
         assert_eq!(shopt(&args(&["-q", "dotglob"]), &mut s).status, 1);
         assert_eq!(shopt(&args(&["-s", "bogus"]), &mut s).status, 1);
         shift(&args(&["1"]), &mut s);
@@ -2018,8 +2652,8 @@ mod tests {
         s.set_alias("ll", "ls -l");
         assert!(type_cmd(&args(&["ll"]), &s).stdout.contains("aliased"));
         assert_eq!(
-            type_cmd(&args(&["-t", "if", "cd"]), &s).stdout,
-            "keyword\nbuiltin\n"
+            type_cmd(&args(&["-t", "if", "cd", "time", "select"]), &s).stdout,
+            "keyword\nbuiltin\nkeyword\nkeyword\n"
         );
         assert_eq!(type_cmd(&args(&["no-such-cmd-xyz"]), &s).status, 1);
         assert!(which(&args(&["cd"]), &s).stdout.contains("built-in"));

@@ -121,25 +121,42 @@ impl fmt::Debug for KeySpec {
 }
 
 impl KeySpec {
-    /// Reads the key.
+    /// Reads the key using `std::env::var` for [`Self::Env`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::NoApiKey`] when the entry or variable is missing.
     pub fn resolve(&self, provider: &str) -> Result<Secret> {
+        self.resolve_with_env(provider, |k| std::env::var(k).ok())
+    }
+
+    /// Reads the key, consulting `env_lookup` for [`Self::Env`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NoApiKey`] when the entry or variable is missing.
+    pub fn resolve_with_env<F>(&self, provider: &str, mut env_lookup: F) -> Result<Secret>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
         match self {
             Self::Keyring { keyring } => keyring::Entry::new(keyring, "xsh")?
                 .get_password()
                 .map(Secret::new)
                 .map_err(|e| match e {
-                    keyring::Error::NoEntry => Error::NoApiKey(provider.to_owned()),
+                    keyring::Error::NoEntry => Error::NoApiKey(format!(
+                        "{provider}; store a key in OS keychain entry `{keyring}` (account `xsh`) or configure an env var in ai.toml"
+                    )),
                     other => other.into(),
                 }),
-            Self::Env { env } => std::env::var(env)
-                .ok()
+            Self::Env { env } => env_lookup(env)
                 .filter(|v| !v.is_empty())
                 .map(Secret::new)
-                .ok_or_else(|| Error::NoApiKey(provider.to_owned())),
+                .ok_or_else(|| {
+                    Error::NoApiKey(format!(
+                        "{provider}; set `{env}`, or configure `[providers.{provider}].api_key` in ai.toml or the OS keychain"
+                    ))
+                }),
         }
     }
 }
@@ -167,6 +184,10 @@ pub fn delete_api_key(service: &str) -> Result<()> {
     }
 }
 
+const fn default_timeout_secs() -> u64 {
+    120
+}
+
 /// `[default]`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -175,12 +196,18 @@ pub struct Defaults {
     pub provider: String,
     /// Model override for the chosen provider.
     pub model: Option<String>,
+    /// Optional separate model used for the second-opinion safety review.
+    #[serde(default)]
+    pub review_model: Option<String>,
     /// Sampling temperature.
     pub temperature: f32,
     /// Context budget in tokens (about 4 bytes per token).
     pub max_context_tokens: u32,
     /// Output token limit.
     pub max_tokens: u32,
+    /// HTTP request timeout in seconds.
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
     /// Ask the model for a second-opinion safety review of every command.
     pub safety_review: bool,
     /// Ask before every agent step.
@@ -195,9 +222,11 @@ impl Default for Defaults {
         Self {
             provider: "openai".into(),
             model: None,
+            review_model: None,
             temperature: 0.2,
             max_context_tokens: 8_000,
             max_tokens: 1_024,
+            timeout_secs: default_timeout_secs(),
             safety_review: true,
             approve_each_step: true,
             autopilot: false,
@@ -222,6 +251,20 @@ impl ProviderConfig {
     #[must_use]
     pub fn chat_base(&self) -> Option<String> {
         endpoint_base(self.base_url.as_deref()?).map(String::from)
+    }
+}
+
+/// Validates that `raw` uses `https://`, or `http://` only for localhost.
+pub(crate) fn validate_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw.trim()).map_err(|_| Error::Url(raw.to_owned()))?;
+    let local = matches!(
+        url.host_str(),
+        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+    );
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if local => Ok(url),
+        _ => Err(Error::Url(raw.to_owned())),
     }
 }
 
@@ -298,6 +341,52 @@ impl AiConfig {
         self.providers.get(name).cloned().unwrap_or_default()
     }
 
+    /// Validates settings ranges, provider name, and configured URLs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownProvider`], [`Error::InvalidConfig`], or
+    /// [`Error::Url`] when a setting is invalid.
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(
+            self.default.provider.as_str(),
+            "openai" | "anthropic" | "ollama" | "custom"
+        ) {
+            return Err(Error::UnknownProvider(self.default.provider.clone()));
+        }
+        if !self.default.temperature.is_finite() || !(0.0..=2.0).contains(&self.default.temperature)
+        {
+            return Err(Error::InvalidConfig(format!(
+                "default.temperature ({}) must be between 0.0 and 2.0",
+                self.default.temperature
+            )));
+        }
+        if self.default.max_context_tokens < 512 {
+            return Err(Error::InvalidConfig(format!(
+                "default.max_context_tokens ({}) must be at least 512",
+                self.default.max_context_tokens
+            )));
+        }
+        if self.default.timeout_secs < 5 {
+            return Err(Error::InvalidConfig(format!(
+                "default.timeout_secs ({}) must be at least 5 seconds",
+                self.default.timeout_secs
+            )));
+        }
+        for p in self.providers.values() {
+            if let Some(raw) = &p.base_url {
+                validate_url(raw)?;
+            }
+        }
+        if self.default.provider == "custom"
+            && let Some(raw) = self.provider("custom").base_url.as_deref()
+        {
+            let base = endpoint_base(raw).ok_or_else(|| Error::Url(raw.to_owned()))?;
+            validate_url(base.as_str())?;
+        }
+        Ok(())
+    }
+
     /// Model for `name`: `[default].model` when `name` is the default
     /// provider, else `[providers.name].model`, else the built-in default.
     #[must_use]
@@ -357,6 +446,62 @@ model = "llama3.1:8b"
             format!("{:?}", Secret::new("sk-live-123")),
             "Secret(<redacted>)"
         );
+        assert_eq!(cfg.default.timeout_secs, 120);
+        assert_eq!(cfg.default.review_model, None);
+        cfg.validate()?;
         Ok(())
+    }
+
+    #[test]
+    fn validate_checks_ranges_provider_and_urls() {
+        let mut cfg = AiConfig::default();
+        assert!(cfg.validate().is_ok());
+
+        cfg.default.temperature = 2.5;
+        assert!(matches!(cfg.validate(), Err(Error::InvalidConfig(_))));
+        cfg.default.temperature = -0.1;
+        assert!(matches!(cfg.validate(), Err(Error::InvalidConfig(_))));
+        cfg.default.temperature = f32::NAN;
+        assert!(matches!(cfg.validate(), Err(Error::InvalidConfig(_))));
+        cfg.default.temperature = 0.2;
+
+        cfg.default.max_context_tokens = 256;
+        assert!(matches!(cfg.validate(), Err(Error::InvalidConfig(_))));
+        cfg.default.max_context_tokens = 8_000;
+
+        cfg.default.timeout_secs = 2;
+        assert!(matches!(cfg.validate(), Err(Error::InvalidConfig(_))));
+        cfg.default.timeout_secs = 60;
+
+        cfg.default.provider = "bogus".into();
+        assert!(matches!(cfg.validate(), Err(Error::UnknownProvider(_))));
+        cfg.default.provider = "openai".into();
+
+        cfg.providers.insert(
+            "openai".into(),
+            ProviderConfig {
+                base_url: Some("http://insecure.example.com/v1".into()),
+                ..ProviderConfig::default()
+            },
+        );
+        assert!(matches!(cfg.validate(), Err(Error::Url(_))));
+    }
+
+    #[test]
+    fn key_spec_resolve_with_env_reports_exact_var_name() {
+        let spec = KeySpec::Env {
+            env: "MY_CUSTOM_API_KEY".into(),
+        };
+        let err = spec
+            .resolve_with_env("openai", |_| None)
+            .expect_err("missing env var");
+        assert!(err.to_string().contains("MY_CUSTOM_API_KEY"), "{err}");
+
+        let secret = spec
+            .resolve_with_env("openai", |k| {
+                (k == "MY_CUSTOM_API_KEY").then(|| "sk-test-value".into())
+            })
+            .expect("resolved");
+        assert_eq!(secret.expose(), "sk-test-value");
     }
 }

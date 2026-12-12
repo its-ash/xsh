@@ -21,6 +21,7 @@ const OWN: &[&str] = &[
     "help",
     "adb-find",
     "adb-connect",
+    "z",
 ];
 
 /// Splits `line` at `;` and newlines outside quotes, parentheses, and
@@ -135,27 +136,59 @@ pub fn intercept(segment: &str, app: &App) -> Option<Vec<String>> {
     Some(words)
 }
 
-fn print_help() {
+fn print_help(app: &App, filter: &[String]) {
+    let all: Vec<(&str, &str)> = BUILTINS.iter().chain(EXTRA_BUILTINS).copied().collect();
+    if !filter.is_empty() {
+        let mut missing = false;
+        for name in filter {
+            if let Some((n, desc)) = all.iter().find(|(k, _)| *k == name.as_str()) {
+                println!("{n}: {desc}");
+            } else {
+                crate::look::print_error(
+                    &app.theme,
+                    app.cfg.ui.screen_reader,
+                    &format!("help: no built-in named `{name}`"),
+                );
+                missing = true;
+            }
+        }
+        if missing {
+            return;
+        }
+        return;
+    }
+    let pad = all.iter().map(|(n, _)| n.len()).max().unwrap_or(10) + 2;
     println!("xsh built-in commands:");
-    for (name, desc) in BUILTINS.iter().chain(EXTRA_BUILTINS) {
-        println!("  {name:<10}{desc}");
+    for (name, desc) in &all {
+        println!("  {name:<pad$}{desc}");
     }
     println!("\nKeys: Ctrl-R history search, Ctrl-K palette, Ctrl-Space command from description,");
-    println!("      Ctrl-Shift-Space (or Alt-G) agent mode, Alt-A agent on autopilot");
+    println!(
+        "      Ctrl-Shift-Space (or Alt-G) agent mode, Alt-A agent on autopilot, Alt-X fix last error"
+    );
 }
 
 /// Runs one built-in implemented in the binary; returns its status.
 async fn run_own(app: &mut App, words: Vec<String>, text: &str) -> i32 {
     if words.first().is_some_and(|w| w == "help") {
-        print_help();
-        app.shell.record_external(text, 0, "");
-        return 0;
+        let args = &words[1..];
+        let mut missing = false;
+        if !args.is_empty() {
+            let all: Vec<(&str, &str)> = BUILTINS.iter().chain(EXTRA_BUILTINS).copied().collect();
+            missing = args
+                .iter()
+                .any(|name| !all.iter().any(|(k, _)| *k == name.as_str()));
+        }
+        print_help(app, args);
+        let status = i32::from(missing);
+        app.shell.record_external(text, status, "");
+        return status;
     }
     if words.first().is_some_and(|w| w == "ssh") {
         let status = match crate::ssh::run(app, &words[1..]).await {
             Ok(code) => code,
             Err(e) => {
-                eprintln!("xsh: {e:#}");
+                crate::look::print_error(&app.theme, app.cfg.ui.screen_reader, &format!("{e:#}"));
                 1
             }
         };
@@ -173,7 +206,11 @@ async fn run_own(app: &mut App, words: Vec<String>, text: &str) -> i32 {
             Some(sub) => match crate::dispatch(app, sub).await {
                 Ok(code) => (code, String::new()),
                 Err(e) => {
-                    eprintln!("xsh: {e:#}");
+                    crate::look::print_error(
+                        &app.theme,
+                        app.cfg.ui.screen_reader,
+                        &format!("{e:#}"),
+                    );
                     (1, format!("xsh: {e:#}"))
                 }
             },
@@ -183,12 +220,44 @@ async fn run_own(app: &mut App, words: Vec<String>, text: &str) -> i32 {
     status
 }
 
-fn may_intercept(line: &str, app: &App) -> bool {
-    if !app.shell.state().aliases().is_empty() || line.trim_start().starts_with('$') {
-        return true;
+/// First command token of a raw segment (skipping leading whitespace and
+/// simple `VAR=val` prefixes), without invoking the full shell parser.
+fn first_command_word(seg: &str) -> Option<&str> {
+    for tok in seg.split_whitespace() {
+        if tok.starts_with('#') {
+            return None;
+        }
+        if tok.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_alphanumeric() || c == '_')
+        }) {
+            continue;
+        }
+        return Some(tok);
     }
-    OWN.iter().any(|cmd| line.contains(cmd))
-        || (app.cfg.shell.ssh_integration && line.contains("ssh"))
+    None
+}
+
+fn may_intercept(line: &str, app: &App) -> bool {
+    let aliases = app.shell.state().aliases();
+    let ssh_on = app.cfg.shell.ssh_integration;
+    for seg in split_top_level(line) {
+        let Some(head) = first_command_word(&seg) else {
+            continue;
+        };
+        if head.starts_with('$') || head.starts_with(['\'', '"']) {
+            return true;
+        }
+        if OWN.contains(&head) || (ssh_on && head == "ssh") {
+            return true;
+        }
+        if let Some(target) = aliases.get(head) {
+            let first = target.split_whitespace().next().unwrap_or_default();
+            if OWN.contains(&first) || (ssh_on && first == "ssh") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Runs a command line: built-ins of the binary and everything else through

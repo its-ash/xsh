@@ -2,7 +2,7 @@ use std::error::Error;
 use std::time::Duration;
 
 use rushy_pty::proto::{ClientMsg, ServerMsg, read_frame, write_frame};
-use rushy_pty::{MuxCommand, PaneCommand, PaneId, server};
+use rushy_pty::{Dir, MuxCommand, PaneCommand, PaneId, server};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -98,6 +98,69 @@ async fn sessions_survive_detach_and_reattach() -> TestResult {
             }
         }
     }
+    // Drain the snapshots emitted for the split so subsequent assertions only
+    // observe frames produced by Focus / RenameWindow / GetScrollback.
+    let mut snap_count = 0usize;
+    while snap_count < 2 {
+        if matches!(next(io).await?, ServerMsg::Snapshot(..)) {
+            snap_count += 1;
+        }
+    }
+
+    // Focus, RenameWindow, and ZoomPane emit View without snapshot storms.
+    write_frame(io, &ClientMsg::Command(MuxCommand::Focus(Dir::Left))).await?;
+    let focused_pane = loop {
+        match next(io).await? {
+            ServerMsg::View(v) => {
+                let p = v
+                    .panes
+                    .iter()
+                    .find(|p| p.focused)
+                    .ok_or("no focused pane")?;
+                break p.id;
+            }
+            ServerMsg::Snapshot(..) => return Err("unexpected snapshot on Focus".into()),
+            ServerMsg::Output(..) => {}
+            other => return Err(format!("unexpected {other:?}").into()),
+        }
+    };
+    write_frame(
+        io,
+        &ClientMsg::Command(MuxCommand::RenameWindow("main".into())),
+    )
+    .await?;
+    loop {
+        match next(io).await? {
+            ServerMsg::View(v) => {
+                assert_eq!(v.windows[0].title, "main");
+                break;
+            }
+            ServerMsg::Snapshot(..) => return Err("unexpected snapshot on RenameWindow".into()),
+            ServerMsg::Output(..) => {}
+            other => return Err(format!("unexpected {other:?}").into()),
+        }
+    }
+    write_frame(
+        io,
+        &ClientMsg::Command(MuxCommand::GetScrollback(focused_pane)),
+    )
+    .await?;
+    loop {
+        match next(io).await? {
+            ServerMsg::Scrollback(pid, lines) => {
+                assert_eq!(pid, focused_pane);
+                assert!(
+                    lines.iter().any(|l| l.contains("persisted-42")),
+                    "{lines:?}"
+                );
+                break;
+            }
+            ServerMsg::Output(..) => {}
+            ServerMsg::Snapshot(..) => return Err("unexpected snapshot on GetScrollback".into()),
+            other => return Err(format!("unexpected {other:?}").into()),
+        }
+    }
+
     write_frame(io, &ClientMsg::Command(MuxCommand::Detach)).await?;
     loop {
         if matches!(next(io).await?, ServerMsg::Detached) {

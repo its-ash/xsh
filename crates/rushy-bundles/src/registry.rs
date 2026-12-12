@@ -1,10 +1,14 @@
 //! Registry index (`registry.json`) and a client with a local cache.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use reqwest::StatusCode;
+use reqwest::header::{ETAG, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt as _;
 use url::Url;
 
 use crate::manifest::{Manifest, valid_name};
@@ -13,6 +17,14 @@ use crate::{Error, Result};
 const MAX_DOWNLOAD: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REDIRECTS: usize = 10;
+const MAX_RETRIES: usize = 2;
+const RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
+
+/// Supported registry index schema major version.
+pub const INDEX_VERSION: u32 = 1;
+
+/// Default time a cached registry index is considered fresh before revalidating.
+pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// Files a bundle may ship besides `bundle.toml`.
 pub const EXTRA_FILES: &[&str] = &["init.rushy", "README.md"];
@@ -25,6 +37,26 @@ pub struct Index {
     pub version: u32,
     /// Available bundles.
     pub bundles: Vec<RegistryEntry>,
+}
+
+impl Index {
+    /// Validates the registry index schema version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if the schema version is unsupported.
+    pub fn validate(&self) -> Result<()> {
+        if self.version == 0 || self.version > INDEX_VERSION {
+            return Err(Error::Invalid {
+                bundle: "registry".into(),
+                reason: format!(
+                    "unsupported registry index version {} (supported: {INDEX_VERSION}); upgrade xsh",
+                    self.version
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// One bundle in the registry.
@@ -62,9 +94,9 @@ pub struct RegistryFile {
 /// Where an index came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexSource {
-    /// Freshly fetched.
+    /// Freshly fetched (or revalidated via HTTP `304 Not Modified`).
     Network,
-    /// Read from the local cache because the fetch failed.
+    /// Read from the local cache (within TTL or because the fetch failed).
     Cache,
 }
 
@@ -83,6 +115,74 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CacheMeta {
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    fetched_at: u64,
+}
+
+impl CacheMeta {
+    fn is_fresh(&self, ttl: Duration) -> bool {
+        if ttl.is_zero() || self.fetched_at == 0 {
+            return false;
+        }
+        now_unix_secs().saturating_sub(self.fetched_at) < ttl.as_secs()
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn cache_meta_path(cache: &Path) -> PathBuf {
+    let mut name = cache.as_os_str().to_os_string();
+    name.push(".meta");
+    PathBuf::from(name)
+}
+
+async fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    tokio::fs::create_dir_all(dir).await?;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
+    let tmp = dir.join(format!(".{base}.{}.{seq}.tmp", std::process::id()));
+    if let Err(e) = tokio::fs::write(&tmp, bytes).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    Ok(())
+}
+
+enum FetchOutcome {
+    NotModified {
+        etag: Option<String>,
+    },
+    Body {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
+fn is_transient_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || err.status().is_some_and(|s| s.is_server_error())
+}
+
+fn retry_delay(attempt: usize) -> Duration {
+    RETRY_BASE_DELAY * (1u32 << attempt.min(4))
+}
+
 /// Fetches the registry index and bundle files.
 ///
 /// Remote URLs must be `https://` on an allowlisted host. A `file://` index
@@ -92,6 +192,7 @@ pub struct RegistryClient {
     index_url: Url,
     allowed_hosts: Vec<String>,
     cache: PathBuf,
+    cache_ttl: Duration,
     http: reqwest::Client,
 }
 
@@ -135,10 +236,19 @@ impl RegistryClient {
             index_url,
             allowed_hosts: allowed_hosts.to_vec(),
             cache: cache.into(),
+            cache_ttl: DEFAULT_CACHE_TTL,
             http,
         };
         client.check(&client.index_url)?;
         Ok(client)
+    }
+
+    /// Overrides how long a cached index is treated as fresh before
+    /// revalidating against the remote registry.
+    #[must_use]
+    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = ttl;
+        self
     }
 
     /// Index URL.
@@ -171,25 +281,72 @@ impl RegistryClient {
         }
     }
 
-    async fn get(&self, url: &Url) -> Result<Vec<u8>> {
-        self.check(url)?;
+    async fn read_local_file(&self, url: &Url) -> Result<Vec<u8>> {
         let too_large = || Error::Url {
             url: url.to_string(),
             reason: "file is larger than 1 MiB".into(),
         };
-        let bytes = if url.scheme() == "file" {
-            let path = url.to_file_path().map_err(|()| Error::Url {
-                url: url.to_string(),
-                reason: "not a local path".into(),
-            })?;
-            tokio::fs::read(path).await?
-        } else {
-            let mut res = self
-                .http
-                .get(url.clone())
-                .send()
-                .await?
-                .error_for_status()?;
+        let path = url.to_file_path().map_err(|()| Error::Url {
+            url: url.to_string(),
+            reason: "not a local path".into(),
+        })?;
+        let meta = tokio::fs::metadata(&path).await?;
+        if meta.len() > MAX_DOWNLOAD as u64 {
+            return Err(too_large());
+        }
+        let file = tokio::fs::File::open(&path).await?;
+        let cap = usize::try_from(meta.len()).unwrap_or(0);
+        let mut bytes = Vec::with_capacity(cap);
+        file.take((MAX_DOWNLOAD as u64) + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > MAX_DOWNLOAD {
+            return Err(too_large());
+        }
+        Ok(bytes)
+    }
+
+    async fn fetch_url(&self, url: &Url, etag: Option<&str>) -> Result<FetchOutcome> {
+        self.check(url)?;
+        if url.scheme() == "file" {
+            let bytes = self.read_local_file(url).await?;
+            return Ok(FetchOutcome::Body { bytes, etag: None });
+        }
+        let too_large = || Error::Url {
+            url: url.to_string(),
+            reason: "file is larger than 1 MiB".into(),
+        };
+        for attempt in 0..=MAX_RETRIES {
+            let mut req = self.http.get(url.clone());
+            if let Some(tag) = etag {
+                req = req.header(IF_NONE_MATCH, tag);
+            }
+            let res = match req.send().await {
+                Ok(res) => res,
+                Err(e) if attempt < MAX_RETRIES && is_transient_error(&e) => {
+                    tokio::time::sleep(retry_delay(attempt)).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if res.status() == StatusCode::NOT_MODIFIED {
+                let res_etag = res
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                return Ok(FetchOutcome::NotModified { etag: res_etag });
+            }
+            if res.status().is_server_error() && attempt < MAX_RETRIES {
+                tokio::time::sleep(retry_delay(attempt)).await;
+                continue;
+            }
+            let mut res = res.error_for_status()?;
+            let res_etag = res
+                .headers()
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             if res
                 .content_length()
                 .is_some_and(|n| n > MAX_DOWNLOAD as u64)
@@ -199,47 +356,135 @@ impl RegistryClient {
             // Read in chunks and stop at the limit: a server that sends no
             // length (or a wrong one) must not make us buffer without end.
             let mut body = Vec::new();
-            while let Some(chunk) = res.chunk().await? {
-                if body.len() + chunk.len() > MAX_DOWNLOAD {
-                    return Err(too_large());
+            let mut retry_body = false;
+            loop {
+                match res.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if body.len() + chunk.len() > MAX_DOWNLOAD {
+                            return Err(too_large());
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(e) if attempt < MAX_RETRIES && is_transient_error(&e) => {
+                        retry_body = true;
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
                 }
-                body.extend_from_slice(&chunk);
             }
-            body
-        };
-        if bytes.len() > MAX_DOWNLOAD {
-            return Err(too_large());
+            if retry_body {
+                tokio::time::sleep(retry_delay(attempt)).await;
+                continue;
+            }
+            return Ok(FetchOutcome::Body {
+                bytes: body,
+                etag: res_etag,
+            });
         }
-        Ok(bytes)
+        Err(Error::Invalid {
+            bundle: "registry".into(),
+            reason: "retry loop exhausted".into(),
+        })
     }
 
-    /// Fetches the index, updating the cache; falls back to the cache when
-    /// offline.
+    async fn get(&self, url: &Url) -> Result<Vec<u8>> {
+        match self.fetch_url(url, None).await? {
+            FetchOutcome::Body { bytes, .. } => Ok(bytes),
+            FetchOutcome::NotModified { .. } => Err(Error::Invalid {
+                bundle: "registry".into(),
+                reason: "unexpected 304 Not Modified".into(),
+            }),
+        }
+    }
+
+    async fn load_meta(&self) -> Option<CacheMeta> {
+        let bytes = tokio::fs::read(cache_meta_path(&self.cache)).await.ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    async fn save_meta(&self, etag: Option<String>) {
+        let meta = CacheMeta {
+            etag,
+            fetched_at: now_unix_secs(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&meta) {
+            let _ = write_atomic(&cache_meta_path(&self.cache), &bytes).await;
+        }
+    }
+
+    async fn save_cache(&self, bytes: &[u8], etag: Option<String>) {
+        if write_atomic(&self.cache, bytes).await.is_ok() {
+            self.save_meta(etag).await;
+        }
+    }
+
+    /// Fetches the index, reusing a fresh cache within TTL, revalidating with
+    /// `If-None-Match` when an `ETag` is cached, and falling back to the cache
+    /// when offline.
     ///
     /// # Errors
     ///
-    /// Fails when the fetch fails and there is no usable cache.
+    /// Fails when the fetch fails and there is no usable cache, or when the
+    /// fetched index is malformed or has an unsupported schema version.
     pub async fn index(&self) -> Result<(Index, IndexSource)> {
-        match self.get(&self.index_url).await {
-            Ok(bytes) => {
-                let index: Index = serde_json::from_slice(&bytes)?;
-                if let Some(dir) = self.cache.parent() {
-                    tokio::fs::create_dir_all(dir).await?;
+        self.index_with_refresh(false).await
+    }
+
+    /// Like [`RegistryClient::index`], bypassing the cache TTL when
+    /// `force_refresh` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the fetch fails and there is no usable cache, or when the
+    /// fetched index is malformed or has an unsupported schema version.
+    pub async fn index_with_refresh(&self, force_refresh: bool) -> Result<(Index, IndexSource)> {
+        let cached_index = self.cached().await;
+        let cached_meta = if cached_index.is_some() {
+            self.load_meta().await
+        } else {
+            None
+        };
+        if !force_refresh
+            && let (Some(cached), Some(meta)) = (&cached_index, &cached_meta)
+            && meta.is_fresh(self.cache_ttl)
+        {
+            return Ok((cached.clone(), IndexSource::Cache));
+        }
+        let send_etag = cached_meta.as_ref().and_then(|m| m.etag.as_deref());
+        match self.fetch_url(&self.index_url, send_etag).await {
+            Ok(FetchOutcome::NotModified { etag }) => {
+                if let Some(cached) = cached_index {
+                    let next_etag = etag.or_else(|| cached_meta.and_then(|m| m.etag));
+                    self.save_meta(next_etag).await;
+                    Ok((cached, IndexSource::Network))
+                } else {
+                    let bytes = self.get(&self.index_url).await?;
+                    let index: Index = serde_json::from_slice(&bytes)?;
+                    index.validate()?;
+                    self.save_cache(&bytes, etag).await;
+                    Ok((index, IndexSource::Network))
                 }
-                tokio::fs::write(&self.cache, &bytes).await?;
+            }
+            Ok(FetchOutcome::Body { bytes, etag }) => {
+                let index: Index = serde_json::from_slice(&bytes)?;
+                index.validate()?;
+                self.save_cache(&bytes, etag).await;
                 Ok((index, IndexSource::Network))
             }
-            Err(e) => match self.cached().await {
+            Err(e) => match cached_index {
                 Some(index) => Ok((index, IndexSource::Cache)),
                 None => Err(e),
             },
         }
     }
 
-    /// The cached index, if readable.
+    /// The cached index, if readable and valid.
     pub async fn cached(&self) -> Option<Index> {
         let bytes = tokio::fs::read(&self.cache).await.ok()?;
-        serde_json::from_slice(&bytes).ok()
+        let index: Index = serde_json::from_slice(&bytes).ok()?;
+        index.validate().ok()?;
+        Some(index)
     }
 
     /// Entries whose name or description contains `query` (case-insensitive).
@@ -248,7 +493,21 @@ impl RegistryClient {
     ///
     /// Fails like [`RegistryClient::index`].
     pub async fn search(&self, query: &str) -> Result<(Vec<RegistryEntry>, IndexSource)> {
-        let (index, src) = self.index().await?;
+        self.search_with_refresh(query, false).await
+    }
+
+    /// Like [`RegistryClient::search`], bypassing the cache TTL when
+    /// `force_refresh` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`RegistryClient::index_with_refresh`].
+    pub async fn search_with_refresh(
+        &self,
+        query: &str,
+        force_refresh: bool,
+    ) -> Result<(Vec<RegistryEntry>, IndexSource)> {
+        let (index, src) = self.index_with_refresh(force_refresh).await?;
         let q = query.to_lowercase();
         let hits = index
             .bundles
@@ -361,5 +620,39 @@ mod tests {
         })?;
         assert!(remote.check(&local).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn index_version_validation() {
+        let ok = Index {
+            version: 1,
+            bundles: Vec::new(),
+        };
+        assert!(ok.validate().is_ok());
+        for bad in [0, 2, 99] {
+            let idx = Index {
+                version: bad,
+                bundles: Vec::new(),
+            };
+            assert!(
+                matches!(idx.validate(), Err(Error::Invalid { .. })),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_meta_freshness_respects_ttl() {
+        let fresh = CacheMeta {
+            etag: Some("\"abc\"".into()),
+            fetched_at: now_unix_secs(),
+        };
+        assert!(fresh.is_fresh(DEFAULT_CACHE_TTL));
+        assert!(!fresh.is_fresh(Duration::ZERO));
+        let stale = CacheMeta {
+            etag: Some("\"abc\"".into()),
+            fetched_at: now_unix_secs().saturating_sub(600),
+        };
+        assert!(!stale.is_fresh(DEFAULT_CACHE_TTL));
     }
 }

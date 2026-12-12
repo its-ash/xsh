@@ -14,9 +14,46 @@ struct SettingsRoot: View {
     @State private var page: SettingsPage? = Catalog.pages.first
     @State private var search = ""
 
-    private var hits: [Setting] {
-        let q = search.lowercased()
-        return Catalog.all.filter { "\($0.label) \($0.help) \($0.id)".lowercased().contains(q) }
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+
+    private var settingHits: [Setting] {
+        Catalog.all.filter { "\($0.label) \($0.help) \($0.id)".lowercased().contains(query) }
+    }
+
+    private var themeHits: [[String: Any]] {
+        store.themes.filter { ($0["name"] as? String ?? "").lowercased().contains(query) }
+    }
+
+    private var profileHits: [[String: Any]] {
+        store.profiles.filter {
+            let name = $0["name"] as? String ?? ""
+            let shell = $0["shell"] as? String ?? ""
+            let dir = $0["directory"] as? String ?? ""
+            return "\(name) \(shell) \(dir)".lowercased().contains(query)
+        }
+    }
+
+    private var bundleHits: [[String: Any]] {
+        store.bundles.filter {
+            let name = $0["name"] as? String ?? ""
+            let desc = $0["description"] as? String ?? ""
+            return "\(name) \(desc)".lowercased().contains(query)
+        }
+    }
+
+    private var actionHits: [SettingsAction] {
+        Catalog.actions.filter { "\($0.title) \($0.subtitle) \($0.keywords)".lowercased().contains(query) }
+    }
+
+    private var hasAnyHit: Bool {
+        !settingHits.isEmpty || !themeHits.isEmpty || !profileHits.isEmpty || !bundleHits.isEmpty || !actionHits.isEmpty
+    }
+
+    private func navigate(to pageID: String) {
+        if let target = Catalog.page(id: pageID) {
+            page = target
+            search = ""
+        }
     }
 
     var body: some View {
@@ -25,7 +62,7 @@ struct SettingsRoot: View {
                 NavigationLink(value: p) { Label(p.title, systemImage: p.icon) }
             }
             .navigationSplitViewColumnWidth(190)
-            .searchable(text: $search, placement: .sidebar, prompt: "Search settings")
+            .searchable(text: $search, placement: .sidebar, prompt: "Search settings, themes, profiles…")
         } detail: {
             VStack(spacing: 0) {
                 if let e = store.saveError {
@@ -36,17 +73,82 @@ struct SettingsRoot: View {
                         .padding(10)
                         .background(.red)
                 }
-                if !search.isEmpty {
+                if !query.isEmpty {
                     Form {
-                        ForEach(hits) { SettingRow(s: $0) }
-                        if hits.isEmpty { Text("No setting matches.").foregroundStyle(.secondary) }
+                        if !settingHits.isEmpty {
+                            Section("Settings") {
+                                ForEach(settingHits) { SettingRow(s: $0) }
+                            }
+                        }
+                        if !themeHits.isEmpty {
+                            Section("Themes") {
+                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150))], spacing: 12) {
+                                    ForEach(themeHits.indices, id: \.self) { i in
+                                        ThemeCard(theme: themeHits[i])
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
+                        if !profileHits.isEmpty {
+                            Section("Profiles") {
+                                ForEach(profileHits.indices, id: \.self) { i in
+                                    let p = profileHits[i]
+                                    let name = p["name"] as? String ?? "Profile"
+                                    let shell = p["shell"] as? String ?? ""
+                                    Button { navigate(to: "profiles") } label: {
+                                        LabeledContent(name) {
+                                            Text(shell.isEmpty ? "Default shell" : shell)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        if !bundleHits.isEmpty {
+                            Section("Bundles") {
+                                ForEach(bundleHits.indices, id: \.self) { i in
+                                    let b = bundleHits[i]
+                                    let name = b["name"] as? String ?? ""
+                                    let desc = b["description"] as? String ?? ""
+                                    Button { navigate(to: "bundles") } label: {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(name)
+                                            if !desc.isEmpty {
+                                                Text(desc).font(.caption).foregroundStyle(.secondary)
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        if !actionHits.isEmpty {
+                            Section("Actions") {
+                                ForEach(actionHits) { action in
+                                    Button { navigate(to: action.pageID) } label: {
+                                        LabeledContent(action.title) {
+                                            Text(action.subtitle)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        if !hasAnyHit {
+                            Text("No setting, theme, profile, bundle, or action matches.")
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .formStyle(.grouped)
                 } else if let page {
                     PageView(page: page).id(page.id)
                 }
             }
-            .navigationTitle(search.isEmpty ? page?.title ?? "Settings" : "Search")
+            .navigationTitle(query.isEmpty ? page?.title ?? "Settings" : "Search")
         }
     }
 }
@@ -90,9 +192,42 @@ struct SettingRow: View {
         Binding { store.string(s.id) } set: { store.set(s.id, $0) }
     }
 
+    private var fontBinding: Binding<String> {
+        Binding {
+            let f = store.string(s.id)
+            if f.isEmpty || (f == "Consolas" && !Fonts.fixedPitchFamilies.contains("Consolas")) {
+                return ""
+            }
+            return f
+        } set: {
+            store.set(s.id, $0)
+        }
+    }
+
+    private var modified: Bool { store.isModified(s.id) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            control
+            HStack(alignment: .center, spacing: 6) {
+                if modified {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                        .help("Modified from default")
+                }
+                control
+                if modified {
+                    Button {
+                        store.unset(s.id)
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Reset to default")
+                }
+            }
             if !s.help.isEmpty {
                 Text(s.help).font(.caption).foregroundStyle(.secondary)
             }
@@ -149,8 +284,12 @@ struct SettingRow: View {
         case .color:
             ColorRow(label: s.label, key: s.id)
         case .font:
-            Picker(s.label, selection: stringBinding) {
-                Text("System monospaced").tag("")
+            Picker(s.label, selection: fontBinding) {
+                Text("System Monospace").tag("")
+                let cur = fontBinding.wrappedValue
+                if !cur.isEmpty && !Fonts.fixedPitchFamilies.contains(cur) {
+                    Text("\(cur) (not installed)").tag(cur)
+                }
                 ForEach(Fonts.fixedPitchFamilies, id: \.self) { Text($0).tag($0) }
             }
         case .theme:
@@ -274,8 +413,24 @@ struct ShortcutField: View {
     @State private var recording = false
     @State private var monitor: Any?
 
+    private var conflicts: [String] {
+        guard let mine = Shortcut(store.string(key))?.normalized else { return [] }
+        return Catalog.allShortcuts.compactMap { other in
+            guard other.id != key,
+                  let otherNorm = Shortcut(store.string(other.id))?.normalized,
+                  otherNorm == mine
+            else { return nil }
+            return other.label
+        }
+    }
+
     var body: some View {
-        HStack {
+        HStack(spacing: 6) {
+            if !conflicts.isEmpty {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .help("Conflicts with: \(conflicts.joined(separator: ", "))")
+            }
             Button(recording ? "Press keys…" : Shortcut.display(store.string(key))) {
                 recording ? stop() : start()
             }
@@ -301,7 +456,7 @@ struct ShortcutField: View {
         recording = true
         Self.activeStop = { stop() }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
-            let flags = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let flags = e.modifierFlags.intersection([.command, .shift, .option, .control])
             if flags == .command, let ch = e.charactersIgnoringModifiers?.lowercased(), ch == "q" || ch == "w" {
                 stop()
                 return e
@@ -401,7 +556,7 @@ struct ThemesExtra: View {
 
     var body: some View {
         Section("Themes") {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150))], spacing: 12) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 155))], spacing: 12) {
                 ForEach(store.themes.indices, id: \.self) { i in
                     ThemeCard(theme: store.themes[i])
                 }
@@ -447,37 +602,94 @@ struct ThemesExtra: View {
 struct ThemeCard: View {
     let theme: [String: Any]
     @ObservedObject private var store = Store.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     private var name: String { theme["name"] as? String ?? "" }
+    private var ansi: [String] { theme["ansi"] as? [String] ?? [] }
+
+    private var isDarkMode: Bool {
+        switch store.string("window.appearance") {
+        case "light": return false
+        case "dark": return true
+        default: return colorScheme == .dark
+        }
+    }
+
+    private var isEffective: Bool {
+        let auto = store.string(isDarkMode ? "window.dark_theme" : "window.light_theme")
+        let active = auto.isEmpty ? store.string("ui.theme") : auto
+        return active == name
+    }
+
+    private var modeTag: String? {
+        let light = store.string("window.light_theme")
+        let dark = store.string("window.dark_theme")
+        if light == name && dark == name { return "Light & Dark" }
+        if light == name { return "Light" }
+        if dark == name { return "Dark" }
+        if isEffective { return "Active" }
+        return nil
+    }
 
     private func color(_ key: String, _ fallback: NSColor) -> Color {
         Color(nsColor: NSColor(hex: theme[key] as? String ?? "") ?? fallback)
     }
 
-    var body: some View {
-        Button {
+    private func selectTheme() {
+        let modeKey = isDarkMode ? "window.dark_theme" : "window.light_theme"
+        if !store.string(modeKey).isEmpty {
+            store.set(modeKey, name)
+        } else {
             store.set("ui.theme", name)
-        } label: {
+        }
+    }
+
+    var body: some View {
+        Button(action: selectTheme) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(name).font(.system(.caption, design: .monospaced)).foregroundStyle(color("foreground", .textColor))
-                HStack(spacing: 2) {
-                    ForEach((theme["ansi"] as? [String] ?? []).prefix(8), id: \.self) { h in
-                        Rectangle()
-                            .fill(Color(nsColor: NSColor(hex: h) ?? .gray))
-                            .frame(width: 12, height: 8)
+                HStack(spacing: 4) {
+                    Text(name)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(color("foreground", .textColor))
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    if let tag = modeTag {
+                        Text(tag)
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .foregroundStyle(color("background", .textBackgroundColor))
+                            .background(color("accent", .controlAccentColor))
+                            .clipShape(Capsule())
+                    }
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    swatchRow(Array(ansi.prefix(8)))
+                    if ansi.count > 8 {
+                        swatchRow(Array(ansi.dropFirst(8).prefix(8)))
                     }
                 }
             }
             .padding(10)
-            .frame(maxWidth: .infinity, minHeight: 58, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 66, alignment: .leading)
             .background(color("background", .textBackgroundColor))
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8).stroke(
-                    store.string("ui.theme") == name ? Color.accentColor : Color.secondary.opacity(0.3),
-                    lineWidth: store.string("ui.theme") == name ? 2 : 1))
+                    isEffective ? Color.accentColor : Color.secondary.opacity(0.3),
+                    lineWidth: isEffective ? 2 : 1))
         }
         .buttonStyle(.plain)
+    }
+
+    private func swatchRow(_ hexes: [String]) -> some View {
+        HStack(spacing: 2) {
+            ForEach(Array(hexes.enumerated()), id: \.offset) { _, h in
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color(nsColor: NSColor(hex: h) ?? .gray))
+                    .frame(width: 13, height: 7)
+            }
+        }
     }
 }
 
@@ -490,7 +702,7 @@ struct AnsiExtra: View {
     ]
 
     private var themeAnsi: [String] {
-        let name = store.string("ui.theme")
+        let name = Palette.effectiveThemeName()
         let t = store.themes.first { $0["name"] as? String == name }
         return t?["ansi"] as? [String] ?? Array(repeating: "#808080", count: 16)
     }
@@ -570,7 +782,7 @@ struct ProfilesExtra: View {
 
     var body: some View {
         Section {
-            Text("A profile is a named way to start a session: a program, a folder, and a look. Use them from Shell > New Tab with Profile.")
+            Text("A profile is a named way to start a session: a program, a folder, and a look. Use them from Shell > New Tab with Profile or Split with Profile.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("Add Profile") {
@@ -585,7 +797,7 @@ struct ProfilesExtra: View {
                     dirty = false
                 }
                 .disabled(!dirty)
-                .keyboardShortcut(.defaultAction)
+                .keyboardShortcut("s", modifiers: .command)
             }
         }
         ForEach($list) { $p in
@@ -613,6 +825,11 @@ struct ProfilesExtra: View {
             }
         }
         .onAppear { list = store.profiles.map(EditableProfile.init) }
+        .onChange(of: store.profilesStamp) { _, _ in
+            if !dirty {
+                list = store.profiles.map(EditableProfile.init)
+            }
+        }
     }
 
     private func field(_ label: String, _ b: Binding<String>, hint: String = "") -> some View {
@@ -792,7 +1009,6 @@ struct HistoryExtra: View {
 private struct AIProviderForm {
     let id: String
     let label: String
-    /// Text about the key, or nil when the provider uses no key.
     let keyNote: String?
     let addressHint: String
 

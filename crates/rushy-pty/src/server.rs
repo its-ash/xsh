@@ -15,10 +15,11 @@ use tokio::task::JoinHandle;
 
 use crate::pane::{PaneCommand, PaneEvent};
 use crate::proto::{ClientMsg, ServerMsg, read_frame, write_frame};
-use crate::session::SessionManager;
+use crate::session::{MuxCommand, SessionManager};
 use crate::{Error, Result};
 
 const CLIENT_QUEUE: usize = 256;
+const PANE_QUEUE: usize = 1_024;
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -40,6 +41,7 @@ pub async fn connect(dir: &Path) -> Result<Connection> {
 struct ClientHandle {
     tx: Sender<ServerMsg>,
     writer: JoinHandle<()>,
+    needs_resync: bool,
 }
 
 enum Event {
@@ -80,7 +82,7 @@ async fn bind_socket(dir: &Path) -> Result<(PathBuf, UnixListener)> {
 pub async fn serve(dir: &Path, command: PaneCommand) -> Result<()> {
     let (path, listener) = bind_socket(dir).await?;
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
-    let (pane_tx, mut pane_rx) = mpsc::unbounded_channel::<PaneEvent>();
+    let (pane_tx, mut pane_rx) = mpsc::channel::<PaneEvent>(PANE_QUEUE);
     let accept_tx = ev_tx.clone();
     let accept_task = tokio::spawn(async move {
         let mut next = 0u64;
@@ -105,9 +107,29 @@ pub async fn serve(dir: &Path, command: PaneCommand) -> Result<()> {
     let mut attached: Option<u64> = None;
     let mut had_session = false;
     loop {
+        let resync_wait = attached.and_then(|cid| {
+            let c = clients.get(&cid)?;
+            if c.needs_resync && !c.tx.is_closed() {
+                let needed = (1 + mgr.visible_panes().len()).clamp(1, CLIENT_QUEUE);
+                Some((cid, c.tx.clone(), needed))
+            } else {
+                None
+            }
+        });
         tokio::select! {
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
+            has_space = wait_for_resync_space(resync_wait.as_ref()) => {
+                if let Some((cid, _, _)) = resync_wait
+                    && let Some(client) = clients.get_mut(&cid)
+                    && client.needs_resync
+                {
+                    client.needs_resync = false;
+                    if has_space && attached == Some(cid) {
+                        send_view(&mgr, client, true);
+                    }
+                }
+            }
             Some(ev) = ev_rx.recv() => match ev {
                 Event::Connected(id, handle) => { clients.insert(id, handle); }
                 Event::Gone(id) => {
@@ -118,37 +140,14 @@ pub async fn serve(dir: &Path, command: PaneCommand) -> Result<()> {
                     }
                 }
                 Event::Msg(id, msg) => {
-                    let tx = clients.get(&id).map(|c| c.tx.clone());
-                    let Some(tx) = tx else { continue };
-                    handle(&mut mgr, &clients, &mut attached, id, &tx, msg);
+                    handle(&mut mgr, &mut clients, &mut attached, id, msg);
                     if !mgr.is_empty() {
                         had_session = true;
                     }
                 }
             },
             Some(ev) = pane_rx.recv() => {
-                let out = attached.and_then(|c| clients.get(&c)).map(|c| &c.tx);
-                match ev {
-                    PaneEvent::Output(pane, bytes) => {
-                        if let Some(tx) = out.filter(|_| mgr.is_visible(pane)) {
-                            let _ = tx.try_send(ServerMsg::Output(pane, bytes));
-                        }
-                    }
-                    PaneEvent::Exited(pane) => {
-                        if mgr.pane(pane).is_none() {
-                            continue;
-                        }
-                        let ours = mgr.session_of(pane) == mgr.attached();
-                        mgr.remove_pane(pane);
-                        if let Some(tx) = out.filter(|_| ours) {
-                            send_view(&mgr, tx, true);
-                        }
-                        if mgr.attached().is_none() {
-                            // `send_view` told the client its session exited.
-                            attached = None;
-                        }
-                    }
-                }
+                handle_pane_event(&mut mgr, &mut clients, &mut attached, ev);
             }
             else => break,
         }
@@ -168,6 +167,50 @@ pub async fn serve(dir: &Path, command: PaneCommand) -> Result<()> {
     .await;
     let _ = std::fs::remove_file(&path);
     Ok(())
+}
+
+async fn wait_for_resync_space(wait: Option<&(u64, Sender<ServerMsg>, usize)>) -> bool {
+    match wait {
+        Some((_, tx, needed)) => tx.reserve_many(*needed).await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+fn handle_pane_event(
+    mgr: &mut SessionManager,
+    clients: &mut HashMap<u64, ClientHandle>,
+    attached: &mut Option<u64>,
+    ev: PaneEvent,
+) {
+    match ev {
+        PaneEvent::Output(pane, bytes) => {
+            if let Some(cid) = *attached
+                && mgr.is_visible(pane)
+                && let Some(client) = clients.get_mut(&cid)
+                && !client.needs_resync
+            {
+                try_send_or_mark(client, ServerMsg::Output(pane, bytes));
+            }
+        }
+        PaneEvent::Exited(pane) => {
+            if mgr.pane(pane).is_none() {
+                return;
+            }
+            let ours = mgr.session_of(pane) == mgr.attached();
+            mgr.remove_pane(pane);
+            if ours
+                && let Some(cid) = *attached
+                && let Some(client) = clients.get_mut(&cid)
+            {
+                client.needs_resync = false;
+                send_view(mgr, client, true);
+            }
+            if mgr.attached().is_none() {
+                // `send_view` told the client its session exited.
+                *attached = None;
+            }
+        }
+    }
 }
 
 fn restrict_dir(dir: &Path) -> std::io::Result<()> {
@@ -209,116 +252,266 @@ fn spawn_client(id: u64, conn: Connection, events: &UnboundedSender<Event>) {
         reader.abort();
         let _ = writer_events.send(Event::Gone(id));
     });
-    let _ = events.send(Event::Connected(id, ClientHandle { tx: out_tx, writer }));
+    let _ = events.send(Event::Connected(
+        id,
+        ClientHandle {
+            tx: out_tx,
+            writer,
+            needs_resync: false,
+        },
+    ));
     let _ = start_tx.send(());
 }
 
-fn send_view(mgr: &SessionManager, tx: &Sender<ServerMsg>, snapshots: bool) {
+fn try_send_or_mark(client: &mut ClientHandle, msg: ServerMsg) -> bool {
+    match client.tx.try_send(msg) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            client.needs_resync = true;
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+fn send_view(mgr: &SessionManager, client: &mut ClientHandle, snapshots: bool) {
     let Some(view) = mgr.view() else {
-        let _ = tx.try_send(ServerMsg::Exited);
+        let _ = client.tx.try_send(ServerMsg::Exited);
         return;
     };
     let ids: Vec<_> = view.panes.iter().map(|p| p.id).collect();
-    let _ = tx.try_send(ServerMsg::View(view));
+    if !try_send_or_mark(client, ServerMsg::View(view)) {
+        return;
+    }
     if snapshots {
         for id in ids {
-            if let Some(p) = mgr.pane(id) {
-                let _ = tx.try_send(ServerMsg::Snapshot(id, p.snapshot()));
+            if let Some(p) = mgr.pane(id)
+                && !try_send_or_mark(client, ServerMsg::Snapshot(id, p.snapshot()))
+            {
+                return;
             }
         }
     }
 }
 
+fn command_needs_snapshots(cmd: &MuxCommand) -> bool {
+    !matches!(
+        cmd,
+        MuxCommand::Focus(_) | MuxCommand::RenameWindow(_) | MuxCommand::ZoomPane
+    )
+}
+
 fn handle(
     mgr: &mut SessionManager,
-    clients: &HashMap<u64, ClientHandle>,
+    clients: &mut HashMap<u64, ClientHandle>,
     attached: &mut Option<u64>,
     id: u64,
-    tx: &Sender<ServerMsg>,
     msg: ClientMsg,
 ) {
+    if !clients.contains_key(&id) {
+        return;
+    }
     let mine = *attached == Some(id);
-    let reply = |r: Result<()>| {
-        let _ = tx.try_send(match r {
-            Ok(()) => ServerMsg::Ok,
-            Err(e) => ServerMsg::Error(e.to_string()),
-        });
-    };
     match msg {
         ClientMsg::List => {
-            let _ = tx.try_send(ServerMsg::Sessions(mgr.list_sessions()));
-        }
-        ClientMsg::Kill(name) => {
-            let killed = mgr
-                .find(&name)
-                .ok_or(Error::NoSession(name))
-                .and_then(|s| mgr.kill_session(s));
-            reply(killed);
-            // The attached session is gone: tell its client instead of
-            // leaving it attached to nothing.
-            if mgr.attached().is_none()
-                && let Some(c) = attached.take().and_then(|c| clients.get(&c))
-            {
-                let _ = c.tx.try_send(ServerMsg::Exited);
+            if let Some(c) = clients.get_mut(&id) {
+                let _ = c.tx.try_send(ServerMsg::Sessions(mgr.list_sessions()));
             }
         }
+        ClientMsg::Kill(name) => handle_kill(mgr, clients, attached, id, name),
         ClientMsg::Attach {
             session,
             create,
             cols,
             rows,
             cwd,
-        } => {
-            let sid = match mgr.find(&session) {
-                Some(s) => Ok(s),
-                None if create => mgr.create_session_in(&session, cwd.map(PathBuf::from)),
-                None => Err(Error::NoSession(session)),
-            };
-            let sid = match sid {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.try_send(ServerMsg::Error(e.to_string()));
-                    return;
-                }
-            };
-            if let Some(prev) = attached.filter(|p| *p != id).and_then(|p| clients.get(&p)) {
-                let _ = prev.tx.try_send(ServerMsg::Detached);
-            }
-            let _ = mgr.resize(cols, rows);
-            match mgr.attach(sid) {
-                Ok(()) => {
-                    *attached = Some(id);
-                    send_view(mgr, tx, true);
-                }
-                Err(e) => {
-                    let _ = tx.try_send(ServerMsg::Error(e.to_string()));
-                }
-            }
-        }
+        } => handle_attach(mgr, clients, attached, id, session, create, cols, rows, cwd),
         ClientMsg::Input(bytes) if mine => {
             let _ = mgr.write_input(&bytes);
         }
         ClientMsg::Resize { cols, rows } if mine => {
-            if mgr.resize(cols, rows).is_ok() {
-                send_view(mgr, tx, false);
+            if mgr.resize(cols, rows).is_ok()
+                && let Some(c) = clients.get_mut(&id)
+            {
+                send_view(mgr, c, false);
             }
         }
-        ClientMsg::Command(cmd) if mine => match mgr.apply(cmd) {
-            Ok(()) if mgr.attached().is_none() => {
-                *attached = None;
-                let _ = tx.try_send(if cmd == crate::MuxCommand::Detach {
+        ClientMsg::Command(cmd) if mine => handle_command(mgr, clients, attached, id, cmd),
+        ClientMsg::Input(_) | ClientMsg::Resize { .. } | ClientMsg::Command(_) => {
+            if let Some(c) = clients.get(&id) {
+                let _ =
+                    c.tx.try_send(ServerMsg::Error(Error::NotAttached.to_string()));
+            }
+        }
+    }
+}
+
+fn handle_kill(
+    mgr: &mut SessionManager,
+    clients: &mut HashMap<u64, ClientHandle>,
+    attached: &mut Option<u64>,
+    id: u64,
+    name: String,
+) {
+    let killed = mgr
+        .find(&name)
+        .ok_or(Error::NoSession(name))
+        .and_then(|s| mgr.kill_session(s));
+    if let Some(c) = clients.get_mut(&id) {
+        let _ = c.tx.try_send(match killed {
+            Ok(()) => ServerMsg::Ok,
+            Err(e) => ServerMsg::Error(e.to_string()),
+        });
+    }
+    // The attached session is gone: tell its client instead of
+    // leaving it attached to nothing.
+    if mgr.attached().is_none()
+        && let Some(cid) = attached.take()
+        && let Some(c) = clients.get(&cid)
+    {
+        let _ = c.tx.try_send(ServerMsg::Exited);
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "unpacks ClientMsg::Attach fields"
+)]
+fn handle_attach(
+    mgr: &mut SessionManager,
+    clients: &mut HashMap<u64, ClientHandle>,
+    attached: &mut Option<u64>,
+    id: u64,
+    session: String,
+    create: bool,
+    cols: u16,
+    rows: u16,
+    cwd: Option<String>,
+) {
+    let sid = match mgr.find(&session) {
+        Some(s) => Ok(s),
+        None if create => mgr.create_session_in(&session, cwd.map(PathBuf::from)),
+        None => Err(Error::NoSession(session)),
+    };
+    let sid = match sid {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(c) = clients.get(&id) {
+                let _ = c.tx.try_send(ServerMsg::Error(e.to_string()));
+            }
+            return;
+        }
+    };
+    if let Some(prev_id) = attached.filter(|p| *p != id)
+        && let Some(prev) = clients.get(&prev_id)
+    {
+        let _ = prev.tx.try_send(ServerMsg::Detached);
+    }
+    let _ = mgr.resize(cols, rows);
+    match mgr.attach(sid) {
+        Ok(()) => {
+            *attached = Some(id);
+            if let Some(c) = clients.get_mut(&id) {
+                c.needs_resync = false;
+                send_view(mgr, c, true);
+            }
+        }
+        Err(e) => {
+            if let Some(c) = clients.get(&id) {
+                let _ = c.tx.try_send(ServerMsg::Error(e.to_string()));
+            }
+        }
+    }
+}
+
+fn handle_command(
+    mgr: &mut SessionManager,
+    clients: &mut HashMap<u64, ClientHandle>,
+    attached: &mut Option<u64>,
+    id: u64,
+    cmd: MuxCommand,
+) {
+    if let MuxCommand::GetScrollback(pane_id) = cmd {
+        let reply = if mgr.session_of(pane_id) == mgr.attached() {
+            mgr.scrollback(pane_id).map_or_else(
+                || ServerMsg::Error(format!("no such pane: {pane_id}")),
+                |lines| ServerMsg::Scrollback(pane_id, lines),
+            )
+        } else {
+            ServerMsg::Error(format!("no such pane: {pane_id}"))
+        };
+        if let Some(c) = clients.get_mut(&id) {
+            try_send_or_mark(c, reply);
+        }
+        return;
+    }
+    let is_detach = matches!(cmd, MuxCommand::Detach);
+    let snapshots = command_needs_snapshots(&cmd);
+    match mgr.apply(cmd) {
+        Ok(()) if mgr.attached().is_none() => {
+            *attached = None;
+            if let Some(c) = clients.get(&id) {
+                let _ = c.tx.try_send(if is_detach {
                     ServerMsg::Detached
                 } else {
                     ServerMsg::Exited
                 });
             }
-            Ok(()) => send_view(mgr, tx, true),
-            Err(e) => {
-                let _ = tx.try_send(ServerMsg::Error(e.to_string()));
-            }
-        },
-        ClientMsg::Input(_) | ClientMsg::Resize { .. } | ClientMsg::Command(_) => {
-            let _ = tx.try_send(ServerMsg::Error(Error::NotAttached.to_string()));
         }
+        Ok(()) => {
+            if let Some(c) = clients.get_mut(&id) {
+                send_view(mgr, c, snapshots);
+            }
+        }
+        Err(e) => {
+            if let Some(c) = clients.get(&id) {
+                let _ = c.tx.try_send(ServerMsg::Error(e.to_string()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Dir, PaneId};
+
+    #[tokio::test]
+    async fn full_client_queue_marks_needs_resync_and_waits_for_space() {
+        let (tx, mut rx) = mpsc::channel::<ServerMsg>(2);
+        let writer = tokio::spawn(async {});
+        let mut client = ClientHandle {
+            tx,
+            writer,
+            needs_resync: false,
+        };
+        assert!(try_send_or_mark(&mut client, ServerMsg::Ok));
+        assert!(try_send_or_mark(&mut client, ServerMsg::Ok));
+        assert!(!client.needs_resync);
+        // Third send overflows the bounded queue and marks needs_resync.
+        assert!(!try_send_or_mark(
+            &mut client,
+            ServerMsg::Output(PaneId(1), b"overflow".to_vec())
+        ));
+        assert!(client.needs_resync);
+
+        // Draining frees capacity so reserve_many completes immediately.
+        assert!(rx.recv().await.is_some());
+        assert!(rx.recv().await.is_some());
+        let wait = (1u64, client.tx.clone(), 2usize);
+        assert!(wait_for_resync_space(Some(&wait)).await);
+    }
+
+    #[test]
+    fn focus_rename_and_zoom_do_not_trigger_snapshot_storms() {
+        assert!(!command_needs_snapshots(&MuxCommand::Focus(Dir::Left)));
+        assert!(!command_needs_snapshots(&MuxCommand::RenameWindow(
+            "logs".into()
+        )));
+        assert!(!command_needs_snapshots(&MuxCommand::ZoomPane));
+        assert!(command_needs_snapshots(&MuxCommand::SplitHorizontal));
+        assert!(command_needs_snapshots(&MuxCommand::NewWindow));
+        assert!(command_needs_snapshots(&MuxCommand::SelectWindow(0)));
+        assert!(command_needs_snapshots(&MuxCommand::SwapPane(Dir::Right)));
     }
 }

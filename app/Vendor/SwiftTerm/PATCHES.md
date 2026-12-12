@@ -53,6 +53,55 @@ Upstream reads the branch, tag and commit with Git. Inside the xsh repository
 that would report xsh's own commit in the terminal's XTVERSION reply. The
 generator now reports the upstream tag and commit above, marked as modified.
 
+## 3. Find bar live match counter and clear on hide
+
+Files: `Sources/SwiftTerm/Mac/MacFindBarView.swift`,
+`Sources/SwiftTerm/Mac/MacTerminalView.swift`.
+
+Adds a live `"3 / 12"` match count label to `TerminalFindBarView` backed by
+`searchMatchSummary(_:options:limit:)`, keeps the find bar stacked above the
+Metal layer view when shown, and clears search highlights via `clearSearch()`
+inside `hideFindBar()`.
+
+## 4. Desktop notification forwarding for OSC 9 and OSC 777
+
+Files: `Sources/SwiftTerm/EscapeSequenceParser.swift`,
+`Sources/SwiftTerm/Apple/TerminalViewDelegate.swift`,
+`Sources/SwiftTerm/Apple/AppleTerminalView.swift`,
+`Sources/SwiftTerm/Mac/MacLocalTerminalView.swift`.
+
+Forwards non-`9;4` OSC 9 messages to `terminal.tdel?.notify(...)`, and forwards
+`notify(source:title:body:)` from `TerminalView` to `TerminalViewDelegate` and
+`LocalProcessTerminalViewDelegate` instead of discarding it.
+
+## 5. Semantic last command output helper
+
+Files: `Sources/SwiftTerm/Apple/TerminalRenderOwner.swift`,
+`Sources/SwiftTerm/Apple/AppleTerminalView.swift`.
+
+Adds `TerminalView.lastCommandOutput() -> String?` to extract the most recent
+OSC 133 command output block cleanly under `terminalLock`.
+
+## 6. Relative `file:line:col` link resolution
+
+Files: `Sources/SwiftTerm/Mac/TerminalLinkOpening.swift`,
+`Sources/SwiftTerm/Mac/MacTerminalView.swift`.
+
+Adds `TerminalView.linkBaseDirectoryProvider` so implicit relative paths resolve
+against the pane's working directory and passes parsed `line` / `col` values in
+`params` while keeping `UntrustedTerminalLink` checks intact.
+
+## 7. FontSet feature-settings preservation and user-input hook
+
+Files: `Sources/SwiftTerm/Mac/MacTerminalView.swift`,
+`Sources/SwiftTerm/Apple/AppleTerminalView.swift`.
+
+Preserves font descriptor `.featureSettings` (such as disabled ligatures) when
+`FontSet` derives bold, italic, and bold-italic faces, and adds
+`TerminalView.onUserInputBytes` for main-thread user input so `TerminalWindow`
+can broadcast typed/pasted input to sibling panes without echoing background
+terminal replies.
+
 ## Upgrading
 
 1. Fetch the new upstream tag and replace `Sources/` and `Plugins/`.

@@ -35,4 +35,6 @@ mod session;
 pub use error::{Error, Result};
 pub use layout::{Axis, Dir, Layout, Rect, neighbor};
 pub use pane::{Pane, PaneCommand, PaneEvent, PaneId};
-pub use session::{MuxCommand, PaneView, SessionId, SessionInfo, SessionManager, View, WindowInfo};
+pub use session::{
+    MuxCommand, PaneInfo, PaneView, SessionId, SessionInfo, SessionManager, View, WindowInfo,
+};

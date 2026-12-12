@@ -1,10 +1,12 @@
 //! Prompt rendering: theme template plus bundle segments with priorities and
 //! truncation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
@@ -24,7 +26,7 @@ pub struct PromptInput<'a> {
     pub host: &'a str,
     /// Display path (with `~`).
     pub path: &'a str,
-    /// Last exit status; non-zero is shown as `[N] `.
+    /// Last exit status; non-zero is shown as `[N] ` and colors the chevron.
     pub status: i32,
 }
 
@@ -130,13 +132,79 @@ struct Item {
     /// Priority of bundle segments; `None` for fixed text.
     priority: Option<u8>,
     is_path: bool,
+    is_literal: bool,
+}
+
+/// Collapses consecutive spaces across adjacent piece boundaries so
+/// `"{path} {git}{node}"` never renders `"  "` when a segment starts with a
+/// leading space.
+fn collapse_boundary_spaces(items: &mut Vec<Item>) {
+    let mut prev_ended_space = false;
+    let mut i = 0;
+    while i < items.len() {
+        if prev_ended_space && items[i].piece.text.starts_with(' ') {
+            let trimmed = items[i].piece.text.trim_start_matches(' ');
+            if trimmed.is_empty() {
+                items.remove(i);
+                continue;
+            }
+            items[i].piece.text = trimmed.to_owned();
+        }
+        prev_ended_space = items[i].piece.text.ends_with(' ');
+        i += 1;
+    }
+}
+
+/// Colors the prompt chevron (`❯` or `>`) in the trailing literal piece with
+/// `error_color` so failed commands are visible even when `{status}` is not in
+/// `prompt.format`.
+fn color_error_chevron(items: Vec<Item>, error_color: Color) -> Vec<Piece> {
+    let idx = items
+        .iter()
+        .rposition(|it| it.is_literal && it.piece.text.chars().any(|c| matches!(c, '❯' | '>')));
+    let mut pieces: Vec<Piece> = items.into_iter().map(|i| i.piece).collect();
+    let Some(idx) = idx else {
+        return pieces;
+    };
+    let text = pieces[idx].text.clone();
+    let base_color = pieces[idx].color;
+    let Some((byte_idx, ch)) = text
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| matches!(c, '❯' | '>'))
+    else {
+        return pieces;
+    };
+    let end = byte_idx + ch.len_utf8();
+    let mut replacement = Vec::with_capacity(3);
+    if byte_idx > 0 {
+        replacement.push(Piece {
+            text: text[..byte_idx].to_owned(),
+            color: base_color,
+        });
+    }
+    replacement.push(Piece {
+        text: text[byte_idx..end].to_owned(),
+        color: error_color,
+    });
+    if end < text.len() {
+        replacement.push(Piece {
+            text: text[end..].to_owned(),
+            color: base_color,
+        });
+    }
+    pieces.splice(idx..=idx, replacement);
+    pieces
 }
 
 /// Renders the theme's prompt into colored pieces that fit `opts.width`.
 ///
-/// Bundle segments without values are omitted. When the prompt is too wide,
-/// the lowest-priority segments are dropped first (rightmost on a tie), then
-/// the path is shortened from the left.
+/// Bundle segments without values are omitted. Consecutive spaces across
+/// adjacent segments are collapsed. When `input.status != 0`, the trailing
+/// prompt chevron (`❯` or `>`) is colored with `theme.error` even when
+/// `{status}` is absent from `theme.prompt_format`. When the prompt is too
+/// wide, the lowest-priority segments are dropped first (rightmost on a tie),
+/// then the path is shortened from the left.
 #[must_use]
 pub fn render_prompt(
     theme: &Theme,
@@ -147,24 +215,32 @@ pub fn render_prompt(
 ) -> Vec<Piece> {
     let fg = theme.foreground;
     let mut items: Vec<Item> = Vec::new();
-    let mut push = |text: String, color: Color, priority: Option<u8>, is_path: bool| {
-        if !text.is_empty() {
-            items.push(Item {
-                piece: Piece { text, color },
-                priority,
-                is_path,
-            });
-        }
-    };
+    let mut push =
+        |text: String, color: Color, priority: Option<u8>, is_path: bool, is_lit: bool| {
+            if !text.is_empty() {
+                items.push(Item {
+                    piece: Piece { text, color },
+                    priority,
+                    is_path,
+                    is_literal: is_lit,
+                });
+            }
+        };
     for token in tokenize(&theme.prompt_format) {
         match token {
-            Token::Lit(s) => push(s, fg, None, false),
+            Token::Lit(s) => push(s, fg, None, false, true),
             Token::Field(name) => match name.as_str() {
-                "user" => push(input.user.to_owned(), theme.prompt_user, None, false),
-                "host" => push(input.host.to_owned(), fg, None, false),
-                "path" => push(input.path.to_owned(), theme.prompt_path, None, true),
+                "user" => push(input.user.to_owned(), theme.prompt_user, None, false, false),
+                "host" => push(input.host.to_owned(), fg, None, false, false),
+                "path" => push(input.path.to_owned(), theme.prompt_path, None, true, false),
                 "status" if input.status != 0 => {
-                    push(format!("[{}] ", input.status), theme.error, None, false);
+                    push(
+                        format!("[{}] ", input.status),
+                        theme.error,
+                        None,
+                        false,
+                        false,
+                    );
                 }
                 other => {
                     if let (Some(seg), Some(vals)) = (segments.get(other), values.get(other)) {
@@ -173,12 +249,14 @@ pub fn render_prompt(
                             text = truncate(&text, usize::from(max), opts.ascii);
                         }
                         let color = parse_color(&seg.color).unwrap_or(fg);
-                        push(text, color, Some(seg.priority), false);
+                        push(text, color, Some(seg.priority), false, false);
                     }
                 }
             },
         }
     }
+    collapse_boundary_spaces(&mut items);
+
     let width = usize::from(opts.width);
     let total = |items: &[Item]| {
         items
@@ -196,6 +274,7 @@ pub fn render_prompt(
         match drop {
             Some(i) => {
                 items.remove(i);
+                collapse_boundary_spaces(&mut items);
             }
             None => break,
         }
@@ -222,7 +301,11 @@ pub fn render_prompt(
             item.piece.text = tail.into_iter().rev().collect();
         }
     }
-    items.into_iter().map(|i| i.piece).collect()
+    if input.status != 0 && !theme.plain {
+        color_error_chevron(items, theme.error)
+    } else {
+        items.into_iter().map(|i| i.piece).collect()
+    }
 }
 
 /// Joins pieces into plain text.
@@ -288,11 +371,38 @@ pub fn to_line(theme: &Theme, pieces: &[Piece]) -> Line<'static> {
 
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(1);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_VERSION_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone)]
+struct CachedVersion {
+    version: String,
+    binary_mtime: Option<SystemTime>,
+    checked_at: Instant,
+}
+
+static VERSION_CACHE: LazyLock<Mutex<HashMap<(String, String), CachedVersion>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn binary_mtime(program: &str, path_env: &str) -> Option<SystemTime> {
+    use std::os::unix::fs::PermissionsExt;
+    for dir in std::env::split_paths(OsStr::new(path_env)) {
+        let candidate = dir.join(program);
+        if let Ok(meta) = candidate.metadata()
+            && meta.is_file()
+            && meta.permissions().mode() & 0o111 != 0
+        {
+            return meta.modified().ok();
+        }
+    }
+    None
+}
 
 async fn run_with_timeout_async(
     program: &str,
     args: &[&str],
     cwd: &Path,
+    path_env: &str,
     limit: Duration,
 ) -> Option<String> {
     let mut cmd = tokio::process::Command::new(program);
@@ -301,22 +411,64 @@ async fn run_with_timeout_async(
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if !path_env.is_empty() {
+        cmd.env("PATH", path_env);
+    }
     let out = tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn run_with_timeout(program: &str, args: &[&str], cwd: &Path, limit: Duration) -> Option<String> {
+fn run_with_timeout(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    path_env: &str,
+    limit: Duration,
+) -> Option<String> {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.block_on(run_with_timeout_async(program, args, cwd, limit))
+        handle.block_on(run_with_timeout_async(program, args, cwd, path_env, limit))
     } else {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .ok()?;
-        rt.block_on(run_with_timeout_async(program, args, cwd, limit))
+        rt.block_on(run_with_timeout_async(program, args, cwd, path_env, limit))
     }
+}
+
+fn cached_tool_version(
+    program: &str,
+    cwd: &Path,
+    path_env: &str,
+    parse: fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mtime = binary_mtime(program, path_env);
+    let key = (program.to_owned(), path_env.to_owned());
+    if let Ok(guard) = VERSION_CACHE.lock()
+        && let Some(entry) = guard.get(&key)
+        && entry.checked_at.elapsed() < VERSION_CACHE_TTL
+        && entry.binary_mtime == mtime
+    {
+        return Some(entry.version.clone());
+    }
+    let out = run_with_timeout(program, &["--version"], cwd, path_env, VERSION_TIMEOUT)?;
+    let version = parse(&out)?;
+    if let Ok(mut guard) = VERSION_CACHE.lock() {
+        if guard.len() >= MAX_VERSION_CACHE_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(
+            key,
+            CachedVersion {
+                version: version.clone(),
+                binary_mtime: mtime,
+                checked_at: Instant::now(),
+            },
+        );
+    }
+    Some(version)
 }
 
 fn git_branch(cwd: &Path) -> Option<String> {
@@ -339,37 +491,60 @@ fn git_branch(cwd: &Path) -> Option<String> {
     })
 }
 
-/// Placeholder values for the built-in segments `git`, `node`, and `python`.
+/// Placeholder values for the built-in segments `git`, `node`, and `python`,
+/// resolving tools using `path_env` (the shell's `PATH`) and caching `node`
+/// and `python3` versions by `(tool, PATH)` and binary mtime.
 ///
-/// This reads files and runs short commands, so call it from
+/// This reads files and may run short commands, so call it from
 /// `spawn_blocking`. Returns `None` for other segments or when the tool is
 /// missing.
 #[must_use]
-pub fn segment_values(name: &str, cwd: &Path) -> Option<BTreeMap<String, String>> {
+pub fn segment_values_with_path(
+    name: &str,
+    cwd: &Path,
+    path_env: &str,
+) -> Option<BTreeMap<String, String>> {
     let mut v = BTreeMap::new();
     match name {
         "git" => {
             v.insert("branch".to_owned(), git_branch(cwd)?);
-            let dirty =
-                run_with_timeout("git", &["status", "--porcelain"], cwd, GIT_STATUS_TIMEOUT)
-                    .is_some_and(|s| !s.is_empty());
+            let dirty = run_with_timeout(
+                "git",
+                &["--no-optional-locks", "status", "--porcelain"],
+                cwd,
+                path_env,
+                GIT_STATUS_TIMEOUT,
+            )
+            .is_some_and(|s| !s.is_empty());
             v.insert(
                 "dirty".to_owned(),
                 if dirty { "*".into() } else { String::new() },
             );
         }
         "node" => {
-            let out = run_with_timeout("node", &["--version"], cwd, VERSION_TIMEOUT)?;
-            v.insert("version".to_owned(), out.trim_start_matches('v').to_owned());
+            let version = cached_tool_version("node", cwd, path_env, |out| {
+                Some(out.trim_start_matches('v').to_owned())
+            })?;
+            v.insert("version".to_owned(), version);
         }
         "python" => {
-            let out = run_with_timeout("python3", &["--version"], cwd, VERSION_TIMEOUT)?;
-            v.insert(
-                "version".to_owned(),
-                out.split_whitespace().last()?.to_owned(),
-            );
+            let version = cached_tool_version("python3", cwd, path_env, |out| {
+                out.split_whitespace().last().map(str::to_owned)
+            })?;
+            v.insert("version".to_owned(), version);
         }
         _ => return None,
     }
     Some(v)
+}
+
+/// Placeholder values for the built-in segments `git`, `node`, and `python`,
+/// using the current process `PATH`.
+///
+/// Prefer [`segment_values_with_path`] when the shell's `PATH` may differ from
+/// the process environment.
+#[must_use]
+pub fn segment_values(name: &str, cwd: &Path) -> Option<BTreeMap<String, String>> {
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    segment_values_with_path(name, cwd, &path_env)
 }

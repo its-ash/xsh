@@ -4,15 +4,18 @@
 //! `xsh app state` and writes with `xsh config set` and the commands here, so
 //! the same validation applies to the app, the prompt, and a hand-edited file.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::{Read as _, Write as _};
+use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
 use ratatui::style::Color;
 use rushy_ai::{
     AiConfig, AiProvider, AiRequest, ChatMessage, KeySpec, OpenAiProvider, ProviderConfig, Secret,
 };
-use rushy_bundles::Effects;
-use rushy_config::{Config, Loader, Profile};
+use rushy_bundles::{BundleStore, Effects, IndexSource, Installed, RegistryEntry};
+use rushy_config::{Config, Loader, PROJECT_FILE, Profile};
 use rushy_tui::{BUILTIN, Theme};
 use serde_json::{Value, json};
 use zeroize::Zeroize as _;
@@ -21,6 +24,10 @@ use crate::app::{App, user_themes};
 use crate::cli::AppCmd;
 
 const PROVIDERS: &[&str] = &["openai", "anthropic", "ollama", "custom"];
+const CONFIG_ENV_SECTIONS: &[&str] = &[
+    "shell", "ui", "mux", "bundles", "history", "window", "font", "colors", "terminal", "keys",
+    "updates",
+];
 const DIFF_LIMIT: usize = 60_000;
 const SUBJECT_LIMIT: usize = 72;
 const COMMIT_PROMPT: &str = "Write one Git commit subject for the diff from the user. \
@@ -94,9 +101,11 @@ fn ai_json(app: &App) -> Value {
         "default": {
             "provider": d.provider,
             "model": d.model.clone().unwrap_or_default(),
+            "review_model": d.review_model.clone().unwrap_or_default(),
             "temperature": d.temperature,
             "max_context_tokens": d.max_context_tokens,
             "max_tokens": d.max_tokens,
+            "timeout_secs": d.timeout_secs,
             "safety_review": d.safety_review,
             "approve_each_step": d.approve_each_step,
             "autopilot": d.autopilot,
@@ -112,14 +121,92 @@ fn ai_json(app: &App) -> Value {
     })
 }
 
+fn has_config_env_override() -> bool {
+    std::env::vars_os().any(|(k, _)| {
+        let Some(name) = k.to_str() else {
+            return false;
+        };
+        let Some(rest) = name
+            .get(..4)
+            .filter(|p| p.eq_ignore_ascii_case("XSH_"))
+            .and_then(|_| name.get(4..))
+        else {
+            return false;
+        };
+        CONFIG_ENV_SECTIONS.iter().any(|sec| {
+            rest.get(..sec.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(sec))
+                && rest.get(sec.len()..).is_some_and(|t| t.starts_with("__"))
+        })
+    })
+}
+
+/// Reuses `app.cfg` when it already matches the saved user `config.toml`
+/// (avoiding a second disk read/parse), and reloads without project/env layers
+/// only when overrides or a parse error may be present.
+fn config_for_state(app: &App) -> (Cow<'_, Config>, Value) {
+    let cwd = app.shell.state().cwd();
+    let has_project = cwd.join(PROJECT_FILE).exists();
+    let has_env = has_config_env_override();
+    if !has_project && !has_env {
+        let cfg_file = app.paths.config_file();
+        if !cfg_file.exists() || app.cfg != Config::default() {
+            return (Cow::Borrowed(&app.cfg), Value::Null);
+        }
+    }
+    match Loader::new(app.paths.clone()).env(false).load() {
+        Ok(c) => (Cow::Owned(c), Value::Null),
+        Err(e) => (Cow::Owned(Config::default()), json!(e.to_string())),
+    }
+}
+
+/// Reuses `app.installed` bundles already loaded during start-up, only reading
+/// any uncached or broken bundle directories from disk.
+fn bundles_for_state(app: &App) -> (Cow<'_, [Installed]>, Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(app.store.dir()) else {
+        return (Cow::Borrowed(&app.installed), Vec::new());
+    };
+    let mut disk_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(rushy_bundles::valid_name)
+        })
+        .map(|e| e.path())
+        .filter(|p| p.join("bundle.toml").is_file())
+        .collect();
+    disk_dirs.sort();
+
+    let loaded_dirs: HashSet<&std::path::Path> =
+        app.installed.iter().map(|b| b.dir.as_path()).collect();
+    if disk_dirs.len() == app.installed.len()
+        && disk_dirs.iter().all(|d| loaded_dirs.contains(d.as_path()))
+    {
+        return (Cow::Borrowed(&app.installed), Vec::new());
+    }
+
+    let mut installed = Vec::with_capacity(disk_dirs.len());
+    let mut broken = Vec::new();
+    for dir in disk_dirs {
+        if let Some(existing) = app.installed.iter().find(|b| b.dir == dir) {
+            installed.push(existing.clone());
+        } else {
+            match BundleStore::load_dir(&dir) {
+                Ok(b) => installed.push(b),
+                Err(e) => broken.push(e.to_string()),
+            }
+        }
+    }
+    installed.sort_by(|a, b| a.name().cmp(b.name()));
+    (Cow::Owned(installed), broken)
+}
+
 fn state(app: &App) -> Result<()> {
     // No project file and no `XSH_*` variables: the app shows what is saved.
-    let (cfg, config_error) = match Loader::new(app.paths.clone()).env(false).load() {
-        Ok(c) => (c, Value::Null),
-        Err(e) => (Config::default(), json!(e.to_string())),
-    };
+    let (cfg, config_error) = config_for_state(app);
     let (themes, theme_errors) = themes_json(&app.paths.themes_dir());
-    let (installed, broken) = app.store.list();
+    let (installed, broken) = bundles_for_state(app);
     let path = app.shell.state().var("PATH").unwrap_or_default().to_owned();
     let fx = Effects::compute(
         &installed,
@@ -142,7 +229,7 @@ fn state(app: &App) -> Result<()> {
         .collect();
     let out = json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "config": cfg,
+        "config": cfg.as_ref(),
         "keys": rushy_config::keys()?,
         "config_error": config_error,
         "paths": {
@@ -156,28 +243,43 @@ fn state(app: &App) -> Result<()> {
         "themes": themes,
         "theme_errors": theme_errors,
         "bundles": bundles,
-        "broken_bundles": broken.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "broken_bundles": broken,
         "ai": ai_json(app),
     });
     println!("{out}");
     Ok(())
 }
 
-async fn registry(app: &App) -> Result<()> {
-    let (index, _) = app.registry()?.index().await?;
-    let list: Vec<Value> = index
-        .bundles
+fn registry_json(
+    entries: &[RegistryEntry],
+    src: IndexSource,
+    is_installed: impl Fn(&str) -> bool,
+) -> Value {
+    let source = match src {
+        IndexSource::Network => "network",
+        IndexSource::Cache => "cache",
+    };
+    let list: Vec<Value> = entries
         .iter()
         .map(|e| {
             json!({
                 "name": e.name,
                 "version": e.version,
                 "description": e.description,
-                "installed": app.store.get(&e.name).is_ok(),
+                "installed": is_installed(&e.name),
+                "source": source,
             })
         })
         .collect();
-    println!("{}", Value::Array(list));
+    Value::Array(list)
+}
+
+async fn registry(app: &App) -> Result<()> {
+    let (index, src) = app.registry()?.index().await?;
+    let out = registry_json(&index.bundles, src, |name| {
+        app.installed.iter().any(|b| b.name() == name) || app.store.get(name).is_ok()
+    });
+    println!("{out}");
     Ok(())
 }
 
@@ -287,15 +389,53 @@ fn same_origin(a: &str, b: &str) -> bool {
     ua.origin().is_tuple() && ua.origin() == ub.origin()
 }
 
+fn is_ai_string_key(key: &str) -> bool {
+    match key {
+        "default.provider" | "default.model" | "default.review_model" => true,
+        _ => {
+            let mut parts = key.split('.');
+            matches!(
+                (parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some("providers"), Some(p), Some("model" | "base_url"), None) if !p.is_empty()
+            )
+        }
+    }
+}
+
+/// Parses an `ai.toml` setting value, keeping string keys as TOML strings even
+/// when `raw` looks like a number, boolean, or date (matching `rushy_config::set_value`).
+fn parse_ai_value(key: &str, raw: &str) -> toml_edit::Value {
+    if is_ai_string_key(key) {
+        match raw.parse::<toml_edit::Value>() {
+            Ok(v) if v.is_str() => v,
+            _ => toml_edit::Value::from(raw),
+        }
+    } else {
+        raw.parse::<toml_edit::Value>()
+            .unwrap_or_else(|_| toml_edit::Value::from(raw))
+    }
+}
+
 async fn ai_models(app: &App, endpoint: &str) -> Result<()> {
     let custom = AiConfig::load(&app.paths.ai_file())?.provider("custom");
     let key = match (&custom.base_url, custom.api_key) {
-        (Some(saved), Some(k)) if same_origin(endpoint, saved) => Some(k.resolve("custom")?),
+        (Some(saved), Some(k)) if same_origin(endpoint, saved) => {
+            Some(k.resolve_with_env("custom", |name| {
+                app.shell.state().var(name).map(str::to_owned)
+            })?)
+        }
         _ => None,
     };
     let models = rushy_ai::list_models(endpoint, key.as_ref()).await?;
     println!("{}", json!(models));
     Ok(())
+}
+
+fn prepare_commit_diff(diff: &str) -> String {
+    rushy_ai::redact_secrets(diff)
+        .chars()
+        .take(DIFF_LIMIT)
+        .collect()
 }
 
 /// The first line of real text in a model's reply, as a safe commit subject.
@@ -320,6 +460,7 @@ async fn commit_message(endpoint: &str, model: &str) -> Result<()> {
     if diff.trim().is_empty() {
         bail!("there is no diff");
     }
+    let safe_diff = prepare_commit_diff(&diff);
     let base = ProviderConfig {
         base_url: Some(endpoint.to_owned()),
         ..ProviderConfig::default()
@@ -331,7 +472,7 @@ async fn commit_message(endpoint: &str, model: &str) -> Result<()> {
         .complete(AiRequest {
             messages: vec![
                 ChatMessage::system(COMMIT_PROMPT),
-                ChatMessage::user(diff.chars().take(DIFF_LIMIT).collect::<String>()),
+                ChatMessage::user(safe_diff),
             ],
             tools: Vec::new(),
             temperature: 0.2,
@@ -350,9 +491,7 @@ pub async fn run(app: &mut App, cmd: AppCmd) -> Result<i32> {
         AppCmd::Registry => registry(app).await?,
         AppCmd::SetProfiles => set_profiles(app)?,
         AppCmd::AiSet { key, value } => edit_ai(app, |doc| {
-            let parsed = value
-                .parse::<toml_edit::Value>()
-                .unwrap_or_else(|_| toml_edit::Value::from(value.as_str()));
+            let parsed = parse_ai_value(&key, &value);
             let (t, last) = ai_table(doc, &key)?;
             t.insert(last, toml_edit::Item::Value(parsed));
             Ok(())
@@ -398,5 +537,73 @@ mod tests {
             "https://evil.example.com/v1",
             "https://api.example.com/v1"
         ));
+    }
+
+    #[test]
+    fn ai_set_preserves_numeric_and_bool_strings_for_string_keys() {
+        assert_eq!(
+            parse_ai_value("default.model", "12345").as_str(),
+            Some("12345")
+        );
+        assert_eq!(
+            parse_ai_value("default.model", "true").as_str(),
+            Some("true")
+        );
+        assert_eq!(
+            parse_ai_value("default.model", "\"gpt-4o\"").as_str(),
+            Some("gpt-4o")
+        );
+        assert_eq!(
+            parse_ai_value("default.review_model", "2025-05-14").as_str(),
+            Some("2025-05-14")
+        );
+        assert_eq!(
+            parse_ai_value("providers.custom.model", "42").as_str(),
+            Some("42")
+        );
+        assert_eq!(
+            parse_ai_value("providers.ollama.base_url", "true").as_str(),
+            Some("true")
+        );
+        assert_eq!(
+            parse_ai_value("default.autopilot", "true").as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            parse_ai_value("default.max_tokens", "2048").as_integer(),
+            Some(2048)
+        );
+        assert_eq!(
+            parse_ai_value("default.temperature", "0.5").as_float(),
+            Some(0.5)
+        );
+    }
+
+    #[test]
+    fn commit_diff_redacts_secrets_before_sending() {
+        let diff = "+OPENAI_API_KEY=sk-proj-1234567890abcdef\n+let x = 1;\n";
+        let prepared = prepare_commit_diff(diff);
+        assert!(!prepared.contains("sk-proj-1234567890abcdef"), "{prepared}");
+        assert!(prepared.contains("[REDACTED]"), "{prepared}");
+        assert!(prepared.contains("+let x = 1;"), "{prepared}");
+    }
+
+    #[test]
+    fn registry_json_surfaces_index_source() {
+        let entries = vec![RegistryEntry {
+            name: "git".into(),
+            version: "1.0.0".into(),
+            description: "Git helpers".into(),
+            repo: "https://github.com/its-ash/xsh".into(),
+            sha256: "abc".into(),
+            url: "plugins/git/bundle.toml".into(),
+            files: Vec::new(),
+        }];
+        let net = registry_json(&entries, IndexSource::Network, |n| n == "git");
+        assert_eq!(net[0]["source"], "network");
+        assert_eq!(net[0]["installed"], true);
+        let cached = registry_json(&entries, IndexSource::Cache, |_| false);
+        assert_eq!(cached[0]["source"], "cache");
+        assert_eq!(cached[0]["installed"], false);
     }
 }

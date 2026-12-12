@@ -11,24 +11,51 @@ use async_trait::async_trait;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use rushy_ai::agent::{self, AgentHost, Approval, CommandOutput, StepEvent, Stop};
-use rushy_ai::{Assistant, ChatMessage, Failure, Settings, Verdict};
+use rushy_ai::{
+    Assistant, ChatMessage, Failure, KeySpec, Settings, TokenUsage, Verdict,
+    check_command_with_aliases,
+};
 use rushy_bundles::{Effects, Installed, Manifest};
 use rushy_core::Shell;
+use rushy_history::HistoryFilter;
+use tokio::sync::mpsc;
 
 use crate::agent_pane;
-use crate::app::{App, display_path, user_themes};
+use crate::app::{AiRuntime, App, display_path, user_themes};
 use crate::cli::{AiCmd, BundleCmd, ConfigCmd, HistoryArgs, HistoryCmd};
-use crate::hud::{self, AgentChoice, Spinner, StepAction, SudoAuth};
+use crate::hud::{self, AgentChoice, Spinner, StepAction, SudoAuth, SuggestAction};
+use crate::look;
 use crate::pretty::{Pal, StepLog};
+use crate::term;
 
 // ---------------------------------------------------------------- config
 
 /// `config list|get|set|unset|edit|path|check`.
+#[expect(clippy::too_many_lines, reason = "dispatches all config subcommands")]
 pub fn config(app: &mut App, cmd: ConfigCmd) -> Result<i32> {
+    let tty = std::io::stdout().is_terminal();
+    let color = tty && !app.cfg.ui.no_color && !app.theme.plain;
     match cmd {
         ConfigCmd::List => {
-            for key in rushy_config::keys()? {
-                println!("{key} = {}", rushy_config::get_value(&app.cfg, &key)?);
+            let keys = rushy_config::keys()?;
+            if tty {
+                let mut rows = Vec::with_capacity(keys.len());
+                for key in keys {
+                    rows.push(vec![key.clone(), rushy_config::get_value(&app.cfg, &key)?]);
+                }
+                print!(
+                    "{}",
+                    look::render_table(
+                        &app.theme,
+                        app.cfg.ui.screen_reader,
+                        &["Key", "Value"],
+                        &rows
+                    )
+                );
+            } else {
+                for key in keys {
+                    println!("{key} = {}", rushy_config::get_value(&app.cfg, &key)?);
+                }
             }
         }
         ConfigCmd::Get { key } => println!("{}", rushy_config::get_value(&app.cfg, &key)?),
@@ -43,9 +70,15 @@ pub fn config(app: &mut App, cmd: ConfigCmd) -> Result<i32> {
             println!("{key} = {}", rushy_config::get_value(&app.cfg, &key)?);
         }
         ConfigCmd::Edit => {
-            let editor = std::env::var("VISUAL")
-                .or_else(|_| std::env::var("EDITOR"))
-                .unwrap_or_else(|_| "vi".to_owned());
+            let editor = app
+                .shell
+                .state()
+                .var("VISUAL")
+                .or_else(|| app.shell.state().var("EDITOR"))
+                .map(str::to_owned)
+                .or_else(|| std::env::var("VISUAL").ok())
+                .or_else(|| std::env::var("EDITOR").ok())
+                .unwrap_or_else(|| "vi".to_owned());
             let file = app.paths.config_file();
             std::fs::create_dir_all(app.paths.config_dir())?;
             // The editor value may hold flags, as in `code -w`.
@@ -60,25 +93,119 @@ pub fn config(app: &mut App, cmd: ConfigCmd) -> Result<i32> {
             return Ok(status.code().unwrap_or(1));
         }
         ConfigCmd::Path => {
-            println!("config:  {}", app.paths.config_file().display());
-            println!("startup: {}", app.rc_path().display());
-            println!("data:    {}", app.paths.data_dir().display());
+            let link = |p: &Path| {
+                let disp = p.display().to_string();
+                term::hyperlink(&format!("file://{disp}"), &disp, color)
+            };
+            println!("config:  {}", link(&app.paths.config_file()));
+            println!("ai:      {}", link(&app.paths.ai_file()));
+            println!("startup: {}", link(&app.rc_path()));
+            println!("data:    {}", link(app.paths.data_dir()));
         }
         ConfigCmd::Check => {
             let cwd = app.shell.state().cwd().to_path_buf();
+            let mut ok = true;
             match rushy_config::Loader::new(app.paths.clone())
                 .project(cwd)
                 .load()
             {
-                Ok(_) => println!("config is valid"),
+                Ok(_) => {}
                 Err(e) => {
-                    eprintln!("xsh: {e}");
-                    return Ok(1);
+                    look::print_error(&app.theme, app.cfg.ui.screen_reader, &e.to_string());
+                    ok = false;
                 }
+            }
+            let ai_path = app.paths.ai_file();
+            if ai_path.exists() {
+                match rushy_ai::AiConfig::load(&ai_path).and_then(|c| c.validate()) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        look::print_error(
+                            &app.theme,
+                            app.cfg.ui.screen_reader,
+                            &format!("{}: {e}", ai_path.display()),
+                        );
+                        ok = false;
+                    }
+                }
+            }
+            if ok {
+                println!("config is valid");
+            } else {
+                return Ok(1);
             }
         }
     }
     Ok(0)
+}
+
+// ---------------------------------------------------------------------- z
+
+/// `z [query...]` — frecency directory jump from encrypted history.
+pub async fn jump(app: &mut App, query: &[String]) -> Result<i32> {
+    let list_only = query.is_empty() || query.first().is_some_and(|q| q == "-l" || q == "--list");
+    let filter = if list_only {
+        query
+            .iter()
+            .skip(usize::from(
+                query.first().is_some_and(|q| q == "-l" || q == "--list"),
+            ))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        query.join(" ")
+    };
+    let hits = {
+        let h = app.history_store()?;
+        h.top_dirs(&filter, 40)?
+    };
+    let home = app.shell.state().home();
+    let existing: Vec<(String, f64)> = hits
+        .into_iter()
+        .filter(|(dir, _)| Path::new(dir).is_dir())
+        .collect();
+    if existing.is_empty() {
+        look::print_error(
+            &app.theme,
+            app.cfg.ui.screen_reader,
+            &format!("z: no matching directory for `{filter}`"),
+        );
+        return Ok(1);
+    }
+    if list_only {
+        let rows: Vec<Vec<String>> = existing
+            .into_iter()
+            .take(15)
+            .map(|(dir, score)| {
+                vec![
+                    format!("{score:.1}"),
+                    display_path(Path::new(&dir), home.as_deref()),
+                ]
+            })
+            .collect();
+        print!(
+            "{}",
+            look::render_table(
+                &app.theme,
+                app.cfg.ui.screen_reader,
+                &["Score", "Directory"],
+                &rows
+            )
+        );
+        return Ok(0);
+    }
+    let cur = app.shell.state().cwd().display().to_string();
+    let target = existing
+        .iter()
+        .find(|(d, _)| d != &cur)
+        .or_else(|| existing.first())
+        .map(|(d, _)| d.clone())
+        .unwrap_or(cur);
+    let escaped = target.replace('\'', "'\\''");
+    let _ = app.shell.run_line(&format!(" cd -- '{escaped}'")).await?;
+    println!("{}", display_path(Path::new(&target), home.as_deref()));
+    Ok(app.shell.last_status())
 }
 
 // ---------------------------------------------------------------- bundles
@@ -137,6 +264,7 @@ fn list_row(b: &Installed, active: bool) {
 }
 
 /// `bundle ...`
+#[expect(clippy::too_many_lines, reason = "dispatches all bundle subcommands")]
 pub async fn bundle(app: &mut App, cmd: BundleCmd) -> Result<i32> {
     match cmd {
         BundleCmd::Install { name } => {
@@ -153,9 +281,12 @@ pub async fn bundle(app: &mut App, cmd: BundleCmd) -> Result<i32> {
             );
             if !inst.manifest.hooks.is_empty() {
                 println!(
-                    "note: it defines {} hook command(s); each one is checked by the safety guard before it runs",
+                    "note: it defines {} hook command(s); each one is checked by the safety guard before it runs:",
                     inst.manifest.hooks.len()
                 );
+                for h in &inst.manifest.hooks {
+                    println!("  hook on {:?}: {}", h.on, h.run);
+                }
             }
             app.reload_bundles();
             Ok(0)
@@ -169,7 +300,11 @@ pub async fn bundle(app: &mut App, cmd: BundleCmd) -> Result<i32> {
         BundleCmd::List => {
             let (list, broken) = app.store.list();
             for e in &broken {
-                eprintln!("xsh: broken bundle: {e}");
+                look::print_warn(
+                    &app.theme,
+                    app.cfg.ui.screen_reader,
+                    &format!("broken bundle: {e}"),
+                );
             }
             if list.is_empty() {
                 println!("no bundles installed; try `bundle search` or `bundle install <name>`");
@@ -182,27 +317,81 @@ pub async fn bundle(app: &mut App, cmd: BundleCmd) -> Result<i32> {
                 std::ffi::OsStr::new(&path),
                 &app.cfg.bundles.disabled,
             );
-            for b in &list {
-                list_row(b, fx.active.contains(b.name()));
+            if std::io::stdout().is_terminal() {
+                let rows: Vec<Vec<String>> = list
+                    .iter()
+                    .map(|b| {
+                        vec![
+                            b.name().to_owned(),
+                            b.manifest.package.version.clone(),
+                            if fx.active.contains(b.name()) {
+                                "active".to_owned()
+                            } else {
+                                "idle".to_owned()
+                            },
+                            b.manifest.package.description.clone(),
+                        ]
+                    })
+                    .collect();
+                print!(
+                    "{}",
+                    look::render_table(
+                        &app.theme,
+                        app.cfg.ui.screen_reader,
+                        &["Bundle", "Version", "State", "Description"],
+                        &rows
+                    )
+                );
+            } else {
+                for b in &list {
+                    list_row(b, fx.active.contains(b.name()));
+                }
             }
             Ok(i32::from(!broken.is_empty()))
         }
         BundleCmd::Search { query } => {
             let (hits, src) = app.registry()?.search(&query).await?;
             if matches!(src, rushy_bundles::IndexSource::Cache) {
-                eprintln!("xsh: offline; showing the cached registry");
+                look::print_warn(
+                    &app.theme,
+                    app.cfg.ui.screen_reader,
+                    "offline; showing the cached registry",
+                );
             }
             if hits.is_empty() {
                 println!("no bundles match `{query}`");
                 return Ok(1);
             }
-            for h in hits {
-                let mark = if app.store.get(&h.name).is_ok() {
-                    "*"
-                } else {
-                    " "
-                };
-                println!("{mark} {:<12} {:<8} {}", h.name, h.version, h.description);
+            if std::io::stdout().is_terminal() {
+                let rows: Vec<Vec<String>> = hits
+                    .into_iter()
+                    .map(|h| {
+                        let mark = if app.store.get(&h.name).is_ok() {
+                            "*"
+                        } else {
+                            ""
+                        };
+                        vec![format!("{mark}{}", h.name), h.version, h.description]
+                    })
+                    .collect();
+                print!(
+                    "{}",
+                    look::render_table(
+                        &app.theme,
+                        app.cfg.ui.screen_reader,
+                        &["Bundle", "Version", "Description"],
+                        &rows
+                    )
+                );
+            } else {
+                for h in hits {
+                    let mark = if app.store.get(&h.name).is_ok() {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    println!("{mark} {:<12} {:<8} {}", h.name, h.version, h.description);
+                }
             }
             Ok(0)
         }
@@ -213,7 +402,14 @@ pub async fn bundle(app: &mut App, cmd: BundleCmd) -> Result<i32> {
                 println!("  installed at {}", b.dir.display());
                 return Ok(0);
             }
-            let (index, _) = app.registry()?.index().await?;
+            let (index, src) = app.registry()?.index().await?;
+            if matches!(src, rushy_bundles::IndexSource::Cache) {
+                look::print_warn(
+                    &app.theme,
+                    app.cfg.ui.screen_reader,
+                    "offline; showing the cached registry",
+                );
+            }
             let Some(e) = index.bundles.iter().find(|b| b.name == name) else {
                 bail!("no bundle named `{name}` is installed or in the registry");
             };
@@ -227,10 +423,16 @@ pub async fn bundle(app: &mut App, cmd: BundleCmd) -> Result<i32> {
 }
 
 async fn update(app: &mut App, name: Option<String>, all: bool) -> Result<i32> {
+    let term_int = app.cfg.shell.terminal_integration;
+    term::progress_indeterminate(term_int);
     let client = app.registry()?;
-    let (index, src) = client.index().await?;
+    let (index, src) = client.index_with_refresh(true).await?;
     if matches!(src, rushy_bundles::IndexSource::Cache) {
-        eprintln!("xsh: offline; comparing against the cached registry");
+        look::print_warn(
+            &app.theme,
+            app.cfg.ui.screen_reader,
+            "offline; comparing against the cached registry",
+        );
     }
     let targets: Vec<String> = match name {
         Some(n) if !all => vec![n],
@@ -242,8 +444,11 @@ async fn update(app: &mut App, name: Option<String>, all: bool) -> Result<i32> {
             .map(|b| b.name().to_owned())
             .collect(),
     };
+    let total = targets.len().max(1);
     let mut failed = false;
-    for t in targets {
+    for (idx, t) in targets.into_iter().enumerate() {
+        let pct = u8::try_from(((idx + 1) * 100 / total).min(100)).unwrap_or(100);
+        term::progress_set(term_int, pct);
         let step = async {
             let cur = app.store.get(&t)?;
             let old = semver::Version::parse(&cur.manifest.package.version)?;
@@ -261,9 +466,14 @@ async fn update(app: &mut App, name: Option<String>, all: bool) -> Result<i32> {
             Ok(())
         };
         if let Err(e) = step.await {
-            eprintln!("xsh: {t}: {e:#}");
+            look::print_error(&app.theme, app.cfg.ui.screen_reader, &format!("{t}: {e:#}"));
             failed = true;
         }
+    }
+    if failed {
+        term::progress_error(term_int, 100);
+    } else {
+        term::progress_clear(term_int);
     }
     app.reload_bundles();
     Ok(i32::from(failed))
@@ -279,33 +489,118 @@ fn when(ts: i64) -> String {
     })
 }
 
+fn fmt_ms(ms: Option<i64>) -> String {
+    let Some(ms) = ms.filter(|&m| m >= 0) else {
+        return String::new();
+    };
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        #[expect(clippy::cast_precision_loss, reason = "duration display precision")]
+        let s = ms as f64 / 1000.0;
+        format!("{s:.1}s")
+    } else {
+        let secs = ms / 1000;
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn print_history_entries(app: &App, entries: &[rushy_history::Entry]) {
+    if !std::io::stdout().is_terminal() {
+        for e in entries {
+            println!("{:>6}  {}  {}", e.id, when(e.ts), e.command);
+        }
+        return;
+    }
+    if entries.is_empty() {
+        return;
+    }
+    let home = app.shell.state().home();
+    let ascii = app.cfg.ui.screen_reader;
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|e| {
+            let status = match e.exit_code {
+                Some(0) => {
+                    if ascii {
+                        "ok".to_owned()
+                    } else {
+                        "✓".to_owned()
+                    }
+                }
+                Some(c) => {
+                    let badge = look::format_exit_badge(c);
+                    if ascii {
+                        format!("x {badge}")
+                    } else {
+                        format!("✗ {badge}")
+                    }
+                }
+                None => String::new(),
+            };
+            vec![
+                e.id.to_string(),
+                when(e.ts),
+                status,
+                fmt_ms(e.duration_ms),
+                display_path(Path::new(&e.cwd), home.as_deref()),
+                e.command.clone(),
+            ]
+        })
+        .collect();
+    print!(
+        "{}",
+        look::render_table(
+            &app.theme,
+            ascii,
+            &["ID", "Time", "Exit", "Took", "Dir", "Command"],
+            &rows
+        )
+    );
+}
+
 /// `history ...`
 pub fn history(app: &mut App, args: HistoryArgs) -> Result<i32> {
     let cmd = match (args.cmd, args.clear) {
         (Some(c), _) => c,
         (None, true) => HistoryCmd::Clear,
         (None, false) => {
-            let h = app.history_store()?;
-            let entries = match args.count {
-                Some(n) => h.recent(n)?,
-                None => h.all()?,
+            let entries = {
+                let h = app.history_store()?;
+                match args.count {
+                    Some(n) => h.recent(n)?,
+                    None => h.all()?,
+                }
             };
-            for e in entries {
-                println!("{:>6}  {}  {}", e.id, when(e.ts), e.command);
-            }
+            print_history_entries(app, &entries);
             return Ok(0);
         }
     };
-    let h = app.history_store()?;
+    let cur_cwd = app.shell.state().cwd().display().to_string();
     match cmd {
-        HistoryCmd::Search { query, limit } => {
-            let found = h.search(&query.join(" "), limit)?;
-            for e in &found {
-                println!("{:>6}  {}  {}", e.id, when(e.ts), e.command);
-            }
+        HistoryCmd::Search {
+            query,
+            limit,
+            cwd,
+            ok,
+        } => {
+            let filter = HistoryFilter {
+                cwd: cwd.then_some(cur_cwd),
+                only_success: ok,
+                deduplicate: false,
+            };
+            let found: Vec<rushy_history::Entry> = {
+                let h = app.history_store()?;
+                h.search_filtered(&query.join(" "), &filter, limit)?
+                    .into_iter()
+                    .map(|hit| hit.entry)
+                    .collect()
+            };
+            print_history_entries(app, &found);
             Ok(i32::from(found.is_empty()))
         }
         HistoryCmd::Export { format, output } => {
+            let h = app.history_store()?;
             if format != "json" {
                 bail!("unsupported format `{format}`; only json is available");
             }
@@ -320,6 +615,7 @@ pub fn history(app: &mut App, args: HistoryArgs) -> Result<i32> {
             Ok(0)
         }
         HistoryCmd::Import { file } => {
+            let h = app.history_store()?;
             let n = if file == Path::new("-") {
                 h.import_json(std::io::stdin().lock())?
             } else {
@@ -331,24 +627,24 @@ pub fn history(app: &mut App, args: HistoryArgs) -> Result<i32> {
             Ok(0)
         }
         HistoryCmd::Pause => {
-            h.pause()?;
+            app.history_store()?.pause()?;
             println!("history is paused; nothing is recorded until `history resume`");
             Ok(0)
         }
         HistoryCmd::Resume => {
-            h.resume()?;
+            app.history_store()?.resume()?;
             println!("history is recording");
             Ok(0)
         }
         HistoryCmd::Clear => {
-            h.clear()?;
+            app.history_store()?.clear()?;
             app.shell.state_mut().clear_history();
             Ok(0)
         }
         HistoryCmd::Status => {
             println!(
                 "history is {}",
-                if h.is_paused()? {
+                if app.history_store()?.is_paused()? {
                     "paused"
                 } else {
                     "recording"
@@ -370,9 +666,26 @@ pub fn theme(app: &mut App, name: Option<String>) -> Result<i32> {
             names.extend(user_themes(&app.paths.themes_dir()));
             names.sort();
             names.dedup();
+            let show_swatches =
+                std::io::stdout().is_terminal() && !app.cfg.ui.no_color && !app.theme.plain;
+            let width = names.iter().map(String::len).max().unwrap_or(12);
             for n in names {
                 let mark = if n == app.cfg.ui.theme { "*" } else { " " };
-                println!("{mark} {n}");
+                if show_swatches && let Ok(t) = rushy_tui::Theme::load(&app.paths.themes_dir(), &n)
+                {
+                    let swatches = if t.plain {
+                        "(plain)".to_owned()
+                    } else {
+                        [t.background, t.foreground, t.accent, t.success, t.error]
+                            .into_iter()
+                            .map(look::swatch)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
+                    println!("{mark} {n:<width$}  {swatches}");
+                } else {
+                    println!("{mark} {n}");
+                }
             }
             Ok(0)
         }
@@ -498,19 +811,43 @@ async fn git_status(cwd: &Path) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn make_assistant<'a>(
+    rt: &'a AiRuntime,
+    aliases: &'a std::collections::BTreeMap<String, String>,
+) -> Assistant<'a> {
+    let mut a = Assistant::new(&*rt.provider, Settings::from(&rt.cfg)).with_aliases(aliases);
+    if let Some(rev) = &rt.review_provider {
+        a = a.with_review_provider(&**rev);
+    }
+    a
+}
+
 async fn confirm(
     assistant: &Assistant<'_>,
     ctx: &rushy_ai::Context,
+    pal: &Pal,
     command: &str,
     allow_insert: bool,
 ) -> Choice {
-    let Ok(verdict) = until_interrupt(assistant.check(command, ctx)).await else {
+    let mut spin = Spinner::start(pal, "Checking safety…");
+    let res = until_interrupt(assistant.check(command, ctx)).await;
+    spin.stop();
+    let Ok(verdict) = res else {
         eprintln!("stopped");
         return Choice::Cancel;
     };
     if let Verdict::Block { .. } = &verdict {
-        println!("refused: {verdict}");
+        print!("{}", pal.refused(&format!("refused: {verdict}")));
         return Choice::Cancel;
+    }
+    if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        eprint!("{}", pal.confirm_bar(allow_insert));
+        let _ = std::io::stderr().flush();
+        return match hud::ask_suggest_action(pal, allow_insert).await {
+            SuggestAction::Insert => Choice::Insert(command.to_owned()),
+            SuggestAction::Run => Choice::Run(command.to_owned()),
+            SuggestAction::Cancel | SuggestAction::Interrupted => Choice::Cancel,
+        };
     }
     let prompt = if allow_insert {
         "[i]nsert in prompt (default), [r]un now, [c]ancel? "
@@ -529,15 +866,19 @@ async fn confirm(
 pub async fn suggest(app: &mut App, text: &str, allow_insert: bool) -> Result<Choice> {
     let rt = app.ai()?;
     let ctx = app.ai_context(&rt.cfg).await;
-    let assistant = Assistant::new(&*rt.provider, Settings::from(&rt.cfg));
+    let aliases = app.shell.state().aliases().clone();
+    let assistant = make_assistant(&rt, &aliases);
     let pal = Pal::for_app(app);
     let mut spin = Spinner::start(&pal, "Thinking…");
-    let res = until_interrupt(assistant.suggest(text, &ctx)).await;
+    let res = until_interrupt(assistant.suggest_stream(text, &ctx, None)).await;
     spin.stop();
-    let s = res??;
-    app.save_transcript(
+    let (s, usage) = res??;
+    let model = rt.cfg.model(&rt.cfg.default.provider);
+    app.save_transcript_full(
         "suggest",
         rt.provider.name(),
+        Some(model),
+        usage,
         vec![
             ChatMessage::user(text),
             ChatMessage::assistant(format!("{} -- {}", s.command, s.explanation), Vec::new()),
@@ -545,10 +886,83 @@ pub async fn suggest(app: &mut App, text: &str, allow_insert: bool) -> Result<Ch
     );
     if s.command.trim().is_empty() {
         print!("{}", pal.answer(&format!("no command: {}", s.explanation)));
+        if let Some(u) = &usage {
+            eprint!("{}", pal.usage_line(u));
+        }
         return Ok(Choice::Cancel);
     }
     print!("{}", pal.suggestion(&s.command, &s.explanation));
-    Ok(confirm(&assistant, &ctx, &s.command, allow_insert).await)
+    if let Some(u) = &usage {
+        eprint!("{}", pal.usage_line(u));
+    }
+    Ok(confirm(&assistant, &ctx, &pal, &s.command, allow_insert).await)
+}
+
+/// Suggests a fix for the last failed command. With `allow_insert`, the user
+/// can insert the fix into the prompt to edit before running.
+pub async fn fix(app: &mut App, allow_insert: bool) -> Result<Choice> {
+    let Some(last) = app.shell.last_failure() else {
+        look::print_error(
+            &app.theme,
+            app.cfg.ui.screen_reader,
+            "no failed command in this session; run `ai fix` at the xsh prompt after a command fails",
+        );
+        return Ok(Choice::Cancel);
+    };
+    let rt = app.ai()?;
+    let ctx = app.ai_context(&rt.cfg).await;
+    let aliases = app.shell.state().aliases().clone();
+    let assistant = make_assistant(&rt, &aliases);
+    let git = if rt.cfg.context.git_status {
+        git_status(&last.cwd).await
+    } else {
+        None
+    };
+    if last.stderr.is_empty() && !app.cfg.shell.capture_stderr {
+        look::print_warn(
+            &app.theme,
+            app.cfg.ui.screen_reader,
+            "shell.capture_stderr is off, so the error text is not available",
+        );
+    }
+    let failure = Failure {
+        command: last.command.clone(),
+        stderr: last.stderr.clone(),
+        exit_code: last.exit_code,
+        cwd: last.cwd.display().to_string(),
+        git_status: git,
+    };
+    let pal = Pal::for_app(app);
+    let mut spin = Spinner::start(&pal, "Analyzing failure…");
+    let res = until_interrupt(assistant.fix_stream(&failure, &ctx, None)).await;
+    spin.stop();
+    let (s, usage) = res??;
+    let model = rt.cfg.model(&rt.cfg.default.provider);
+    app.save_transcript_full(
+        "fix",
+        rt.provider.name(),
+        Some(model),
+        usage,
+        vec![
+            ChatMessage::user(format!(
+                "{} (exit {})\n{}",
+                failure.command, failure.exit_code, failure.stderr
+            )),
+            ChatMessage::assistant(format!("{} -- {}", s.command, s.explanation), Vec::new()),
+        ],
+    );
+    if s.command.trim().is_empty() {
+        print!("{}", pal.answer(&s.explanation));
+        if let Some(u) = &usage {
+            eprint!("{}", pal.usage_line(u));
+        }
+        return Ok(Choice::Cancel);
+    }
+    print!("{}", pal.suggestion(&s.command, &s.explanation));
+    if let Some(u) = &usage {
+        eprint!("{}", pal.usage_line(u));
+    }
+    Ok(confirm(&assistant, &ctx, &pal, &s.command, allow_insert).await)
 }
 
 /// How an agent run handles step approvals.
@@ -565,6 +979,10 @@ pub enum AgentMode {
 /// The terminal side of an agent run: futuristic step cards, inline approvals,
 /// live animated thinking indicator, and command execution in this terminal.
 /// `ai agent`, `ai <prompt>`, and `ai claude` share it.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent agent UI state flags"
+)]
 pub(crate) struct CliHost<'a> {
     pub(crate) shell: &'a mut Shell,
     pub(crate) ask_each: bool,
@@ -582,6 +1000,10 @@ pub(crate) struct CliHost<'a> {
     pub(crate) last_elapsed: Duration,
     /// Whether the last step streamed live output in the terminal.
     pub(crate) last_ran_live: bool,
+    /// Whether the current assistant turn already streamed text deltas live.
+    pub(crate) streamed_text: bool,
+    /// Whether OSC 9;4 terminal progress bars are enabled.
+    pub(crate) term_int: bool,
     /// Every step so far, for the report at the end.
     pub(crate) steps: Vec<StepLog>,
 }
@@ -723,10 +1145,40 @@ impl AgentHost for CliHost<'_> {
         out
     }
 
+    #[expect(clippy::too_many_lines, reason = "handles all StepEvent variants")]
     fn event(&mut self, event: StepEvent<'_>) {
-        self.clear_thinking();
         match event {
+            StepEvent::TextDelta(delta) => {
+                self.clear_thinking();
+                if !self.streamed_text {
+                    eprint!("\n{}  ", self.pal.rail());
+                    self.streamed_text = true;
+                }
+                let formatted = delta.replace('\n', &format!("\n{}  ", self.pal.rail()));
+                eprint!("{formatted}");
+                let _ = std::io::stderr().flush();
+            }
+            StepEvent::CheckingSafety(_) => {
+                if let Some(spin) = &self.spinner {
+                    spin.set_label("Checking safety…");
+                } else {
+                    self.spinner = Some(Spinner::start(&self.pal, "Checking safety…"));
+                }
+            }
+            StepEvent::Retry { attempt, wait_ms } => {
+                let msg = format!("Retrying (attempt {attempt}, {wait_ms}ms)…");
+                if let Some(spin) = &self.spinner {
+                    spin.set_label(msg);
+                } else {
+                    self.spinner = Some(Spinner::start(&self.pal, &msg));
+                }
+            }
             StepEvent::Thinking => {
+                if self.streamed_text {
+                    eprintln!();
+                    self.streamed_text = false;
+                }
+                self.clear_thinking();
                 let label = if self.steps.is_empty() {
                     "Synthesizing plan…"
                 } else {
@@ -734,12 +1186,25 @@ impl AgentHost for CliHost<'_> {
                 };
                 self.spinner = Some(Spinner::start(&self.pal, label));
             }
-            StepEvent::Said { text } => eprint!("\n{}", self.pal.said(text)),
+            StepEvent::Said { text } => {
+                self.clear_thinking();
+                if self.streamed_text {
+                    eprintln!();
+                    self.streamed_text = false;
+                } else {
+                    eprint!("\n{}", self.pal.said(text));
+                }
+            }
             StepEvent::Blocked {
                 step,
                 command,
                 reason,
             } => {
+                if self.streamed_text {
+                    eprintln!();
+                    self.streamed_text = false;
+                }
+                self.clear_thinking();
                 eprint!(
                     "{}",
                     self.pal.step_head(step, self.limit, command, "", true)
@@ -755,8 +1220,21 @@ impl AgentHost for CliHost<'_> {
                 });
             }
             StepEvent::Ran {
-                command, output, ..
+                step,
+                command,
+                output,
             } => {
+                if self.streamed_text {
+                    eprintln!();
+                    self.streamed_text = false;
+                }
+                self.clear_thinking();
+                if let Some(limit) = self.limit
+                    && limit > 0
+                {
+                    let pct = u8::try_from((step * 100 / limit).min(99)).unwrap_or(99);
+                    term::progress_set(self.term_int, pct);
+                }
                 let dur = Pal::fmt_elapsed(self.last_elapsed);
                 self.steps.push(StepLog {
                     command: command.to_owned(),
@@ -791,18 +1269,29 @@ impl AgentHost for CliHost<'_> {
     }
 }
 
+fn format_key_spec(spec: &KeySpec) -> String {
+    match spec {
+        KeySpec::Keyring { keyring } => format!("keychain ({keyring})"),
+        KeySpec::Env { env } => format!("env ${env}"),
+    }
+}
+
 fn ai_status(app: &App) -> Result<i32> {
     let cfg = rushy_ai::AiConfig::load(&app.paths.ai_file())?;
     let name = cfg.default.provider.clone();
     println!("provider: {name}");
     println!("model: {}", cfg.model(&name));
+    if let Some(rev) = &cfg.default.review_model {
+        println!("review model: {rev}");
+    }
+    println!("timeout: {}s", cfg.default.timeout_secs);
     let p = cfg.provider(&name);
     let base = p.chat_base();
     match (&name[..], p.api_key) {
         ("custom", key) => {
             println!("endpoint: {}", base.as_deref().unwrap_or("not set"));
             match key {
-                Some(k) => println!("api key: {k:?}"),
+                Some(k) => println!("api key: {}", format_key_spec(&k)),
                 None => println!("api key: none"),
             }
         }
@@ -810,8 +1299,8 @@ fn ai_status(app: &App) -> Result<i32> {
             "endpoint: {}",
             p.base_url.as_deref().unwrap_or("http://localhost:11434")
         ),
-        (_, Some(k)) => println!("api key: {k:?}"),
-        (_, None) => println!("api key: from the {}_API_KEY variable", name.to_uppercase()),
+        (_, Some(k)) => println!("api key: {}", format_key_spec(&k)),
+        (_, None) => println!("api key: env ${}_API_KEY", name.to_uppercase()),
     }
     println!("config: {}", app.paths.ai_file().display());
     Ok(0)
@@ -820,22 +1309,52 @@ fn ai_status(app: &App) -> Result<i32> {
 async fn ai_explain(app: &mut App, command: &str) -> Result<i32> {
     let rt = app.ai()?;
     let ctx = app.ai_context(&rt.cfg).await;
-    let assistant = Assistant::new(&*rt.provider, Settings::from(&rt.cfg));
+    let aliases = app.shell.state().aliases().clone();
+    let assistant = make_assistant(&rt, &aliases);
     let pal = Pal::for_app(app);
+    let stream_tty = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
     let mut spin = Spinner::start(&pal, "Thinking…");
-    let res = until_interrupt(assistant.explain(command, &ctx)).await;
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let fut = assistant.explain_stream(command, &ctx, stream_tty.then_some(tx));
+    tokio::pin!(fut);
+    let mut streamed = false;
+    let res = loop {
+        tokio::select! {
+            r = &mut fut => break Ok(r),
+            Some(delta) = rx.recv(), if stream_tty => {
+                if !streamed {
+                    spin.stop();
+                    eprintln!();
+                    streamed = true;
+                }
+                eprint!("{delta}");
+                let _ = std::io::stderr().flush();
+            }
+            Ok(()) = tokio::signal::ctrl_c() => break Err(anyhow::anyhow!("stopped")),
+        }
+    };
     spin.stop();
-    let text = res??;
+    if streamed {
+        // Clear the raw streamed preview line break before rendering the formatted bubble.
+        eprintln!();
+    }
+    let (text, usage) = res??;
     let report = format!("### Question\n{}\n\n### Answer\n{text}", command.trim());
     print!("\n{}", pal.bubble(&report, "xsh"));
-    // A question is not a command: only warn about text that parses.
-    let verdict = rushy_ai::check_command(command);
-    if !verdict.is_allowed() && verdict.rule() != Some("unparseable") {
-        println!("\nwarning: {verdict}");
+    if let Some(u) = &usage {
+        eprint!("{}", pal.usage_line(u));
     }
-    app.save_transcript(
+    // A question is not a command: only warn about text that parses.
+    let verdict = check_command_with_aliases(command, &aliases);
+    if !verdict.is_allowed() && verdict.rule() != Some("unparseable") {
+        print!("\n{}", pal.warning_banner(&verdict.to_string()));
+    }
+    let model = rt.cfg.model(&rt.cfg.default.provider);
+    app.save_transcript_full(
         "explain",
         rt.provider.name(),
+        Some(model),
+        usage,
         vec![
             ChatMessage::user(command),
             ChatMessage::assistant(text, Vec::new()),
@@ -844,13 +1363,140 @@ async fn ai_explain(app: &mut App, command: &str) -> Result<i32> {
     Ok(0)
 }
 
+#[expect(clippy::too_many_lines, reason = "interactive multi-turn chat loop")]
+async fn ai_chat(app: &mut App, initial: Vec<String>) -> Result<i32> {
+    let rt = app.ai()?;
+    let ctx = app.ai_context(&rt.cfg).await;
+    let aliases = app.shell.state().aliases().clone();
+    let assistant = make_assistant(&rt, &aliases);
+    let pal = Pal::for_app(app);
+    let model = rt.cfg.model(&rt.cfg.default.provider);
+    let stream_tty = std::io::stdout().is_terminal();
+    let mut history: Vec<ChatMessage> = Vec::new();
+    let mut total_usage = TokenUsage::default();
+    let mut pending = (!initial.is_empty()).then(|| initial.join(" "));
+
+    eprintln!(
+        "{}",
+        pal.dim(&format!(
+            "xsh ai chat ({}/{model}) · type /clear to reset, /exit or Ctrl-D to quit",
+            rt.provider.name()
+        ))
+    );
+
+    loop {
+        let user_msg = if let Some(first) = pending.take() {
+            first
+        } else {
+            eprint!("\n{} ", pal.cyber_bold("you ❯"));
+            let _ = std::io::stderr().flush();
+            let line = tokio::task::spawn_blocking(|| {
+                let mut s = String::new();
+                match std::io::stdin().read_line(&mut s) {
+                    Ok(0) | Err(_) => None,
+                    Ok(_) => Some(s),
+                }
+            })
+            .await
+            .unwrap_or(None);
+            let Some(raw) = line else {
+                eprintln!();
+                break;
+            };
+            raw.trim().to_owned()
+        };
+        if user_msg.is_empty() {
+            continue;
+        }
+        if matches!(user_msg.as_str(), "/exit" | "/quit" | "exit" | "quit") {
+            break;
+        }
+        if user_msg == "/clear" {
+            history.clear();
+            look::print_ok(&app.theme, app.cfg.ui.screen_reader, "conversation cleared");
+            continue;
+        }
+
+        let mut spin = Spinner::start(&pal, "Thinking…");
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let mut streamed = false;
+        let res = {
+            let fut = assistant.chat_stream(&ctx, &history, &user_msg, stream_tty.then_some(tx));
+            tokio::pin!(fut);
+            loop {
+                tokio::select! {
+                    r = &mut fut => break Ok(r),
+                    Some(delta) = rx.recv(), if stream_tty => {
+                        if !streamed {
+                            spin.stop();
+                            println!();
+                            streamed = true;
+                        }
+                        print!("{delta}");
+                        let _ = std::io::stdout().flush();
+                    }
+                    Ok(()) = tokio::signal::ctrl_c() => break Err(anyhow::anyhow!("stopped")),
+                }
+            }
+        };
+        spin.stop();
+        match res {
+            Ok(Ok((reply, usage))) => {
+                if streamed {
+                    println!();
+                } else {
+                    print!("\n{}", pal.bubble(&reply, "xsh"));
+                }
+                if let Some(u) = usage {
+                    eprint!("{}", pal.usage_line(&u));
+                    total_usage += u;
+                }
+                history.push(ChatMessage::user(&user_msg));
+                history.push(ChatMessage::assistant(reply, Vec::new()));
+            }
+            Ok(Err(e)) => {
+                look::print_error(&app.theme, app.cfg.ui.screen_reader, &format!("{e:#}"));
+            }
+            Err(_) => {
+                eprintln!();
+                look::print_warn(&app.theme, app.cfg.ui.screen_reader, "stopped");
+            }
+        }
+    }
+
+    if !history.is_empty() {
+        app.save_transcript_full(
+            "chat",
+            rt.provider.name(),
+            Some(model),
+            (!total_usage.is_empty()).then_some(total_usage),
+            history,
+        );
+    }
+    Ok(0)
+}
+
 /// `ai ...`. `model` is `ai --model`; the other modes read it through
 /// [`App::ai`], and `ai claude` passes it to Claude Code.
 pub async fn ai(app: &mut App, cmd: AiCmd, model: Option<String>) -> Result<i32> {
     match cmd {
-        AiCmd::Claude { auto, goal } => {
-            crate::claude::run(app, &goal.join(" "), auto, model.as_deref()).await
+        AiCmd::Claude {
+            auto,
+            continue_session,
+            resume,
+            goal,
+        } => {
+            crate::claude::run_with_options(
+                app,
+                &goal.join(" "),
+                auto,
+                model.as_deref(),
+                continue_session,
+                resume.as_deref(),
+            )
+            .await
         }
+        AiCmd::Chat { prompt } => ai_chat(app, prompt).await,
         AiCmd::Status => ai_status(app),
         // `ai <prompt>`: ask whether to run Ask agent or Agent auto, then run it.
         AiCmd::Ask(prompt) => {
@@ -865,57 +1511,16 @@ pub async fn ai(app: &mut App, cmd: AiCmd, model: Option<String>) -> Result<i32>
         }
         AiCmd::Explain { command } => ai_explain(app, &command.join(" ")).await,
         AiCmd::Fix => {
-            let Some(last) = app.shell.last_failure() else {
-                eprintln!(
-                    "xsh: no failed command in this session; run `ai fix` at the xsh prompt after a command fails"
+            if app.shell.last_failure().is_none() {
+                look::print_error(
+                    &app.theme,
+                    app.cfg.ui.screen_reader,
+                    "no failed command in this session; run `ai fix` at the xsh prompt after a command fails",
                 );
                 return Ok(1);
-            };
-            let rt = app.ai()?;
-            let ctx = app.ai_context(&rt.cfg).await;
-            let assistant = Assistant::new(&*rt.provider, Settings::from(&rt.cfg));
-            let git = if rt.cfg.context.git_status {
-                git_status(&last.cwd).await
-            } else {
-                None
-            };
-            if last.stderr.is_empty() && !app.cfg.shell.capture_stderr {
-                eprintln!(
-                    "xsh: note: shell.capture_stderr is off, so the error text is not available"
-                );
             }
-            let failure = Failure {
-                command: last.command.clone(),
-                stderr: last.stderr.clone(),
-                exit_code: last.exit_code,
-                cwd: last.cwd.display().to_string(),
-                git_status: git,
-            };
-            let pal = Pal::for_app(app);
-            let mut spin = Spinner::start(&pal, "Analyzing failure…");
-            let res = until_interrupt(assistant.fix(&failure, &ctx)).await;
-            spin.stop();
-            let s = res??;
-            app.save_transcript(
-                "fix",
-                rt.provider.name(),
-                vec![
-                    ChatMessage::user(format!(
-                        "{} (exit {})\n{}",
-                        failure.command, failure.exit_code, failure.stderr
-                    )),
-                    ChatMessage::assistant(
-                        format!("{} -- {}", s.command, s.explanation),
-                        Vec::new(),
-                    ),
-                ],
-            );
-            if s.command.trim().is_empty() {
-                print!("{}", pal.answer(&s.explanation));
-                return Ok(0);
-            }
-            print!("{}", pal.suggestion(&s.command, &s.explanation));
-            run_choice(app, confirm(&assistant, &ctx, &s.command, false).await).await
+            let choice = fix(app, false).await?;
+            run_choice(app, choice).await
         }
         AiCmd::Suggest { description } => {
             let choice = suggest(app, &description.join(" "), false).await?;
@@ -951,11 +1556,16 @@ pub async fn agent_goal(app: &mut App, goal: &str, auto: bool) -> Result<i32> {
 
 /// Runs agent mode for `goal` with an explicit approval mode, entirely inside
 /// the current terminal.
+#[expect(
+    clippy::too_many_lines,
+    reason = "coordinates agent run, Ctrl-C, and report"
+)]
 pub async fn agent_goal_mode(app: &mut App, goal: &str, mode: AgentMode) -> Result<i32> {
     let started = Instant::now();
     let rt = app.ai()?;
     let ctx = app.ai_context(&rt.cfg).await;
-    let assistant = Assistant::new(&*rt.provider, Settings::from(&rt.cfg));
+    let aliases = app.shell.state().aliases().clone();
+    let assistant = make_assistant(&rt, &aliases);
     let (auto, ask_each) = match mode {
         AgentMode::Ask => (false, true),
         AgentMode::Auto => (true, false),
@@ -979,8 +1589,10 @@ pub async fn agent_goal_mode(app: &mut App, goal: &str, mode: AgentMode) -> Resu
     } else {
         "rules"
     };
+    let term_int = app.cfg.shell.terminal_integration;
     let env_line = format!("{cwd} · {provider}/{model} · guard: {guard}");
     eprint!("{}", pal.agent_banner(goal, auto, limit, &env_line));
+    term::progress_indeterminate(term_int);
     if !tty && ask_each {
         eprintln!(
             "{}  {}",
@@ -1001,10 +1613,12 @@ pub async fn agent_goal_mode(app: &mut App, goal: &str, mode: AgentMode) -> Resu
         spinner: None,
         last_elapsed: Duration::ZERO,
         last_ran_live: false,
+        streamed_text: false,
+        term_int,
         steps: Vec::new(),
     };
     let finished = {
-        let work = agent::run_limited(&assistant, goal, &ctx, &mut host, limit);
+        let work = agent::run_limited_with_partial(&assistant, goal, &ctx, &mut host, limit);
         tokio::pin!(work);
         loop {
             tokio::select! {
@@ -1024,6 +1638,10 @@ pub async fn agent_goal_mode(app: &mut App, goal: &str, mode: AgentMode) -> Resu
         }
     };
     host.clear_thinking();
+    if host.streamed_text {
+        eprintln!();
+    }
+    term::progress_clear(term_int);
     let steps = std::mem::take(&mut host.steps);
     drop(host);
     let elapsed = started.elapsed();
@@ -1035,8 +1653,45 @@ pub async fn agent_goal_mode(app: &mut App, goal: &str, mode: AgentMode) -> Resu
         );
         return Ok(130);
     };
-    let out = out?;
-    app.save_transcript("agent", rt.provider.name(), out.messages.clone());
+    let out = match out {
+        Ok(o) => o,
+        Err(err) => {
+            if !err.messages.is_empty() {
+                app.save_transcript_full(
+                    "agent",
+                    rt.provider.name(),
+                    Some(model.clone()),
+                    (!err.usage.is_empty()).then_some(err.usage),
+                    err.messages,
+                );
+            }
+            if !steps.is_empty() {
+                let answer = format!(
+                    "*Stopped on error after {} step(s): {}*",
+                    err.steps, err.source
+                );
+                print!(
+                    "\n{}",
+                    pal.agent_report_with_usage(
+                        goal,
+                        &answer,
+                        &steps,
+                        Some(elapsed),
+                        false,
+                        (!err.usage.is_empty()).then_some(&err.usage),
+                    )
+                );
+            }
+            return Err(err.source.into());
+        }
+    };
+    app.save_transcript_full(
+        "agent",
+        rt.provider.name(),
+        Some(model),
+        (!out.usage.is_empty()).then_some(out.usage),
+        out.messages.clone(),
+    );
     let completed = out.stop == Stop::Done;
     let answer = match out.stop {
         Stop::Done if out.summary.trim().is_empty() => "*The agent gave no summary.*".to_owned(),
@@ -1046,7 +1701,14 @@ pub async fn agent_goal_mode(app: &mut App, goal: &str, mode: AgentMode) -> Resu
     };
     print!(
         "\n{}",
-        pal.agent_report(goal, &answer, &steps, Some(elapsed), completed)
+        pal.agent_report_with_usage(
+            goal,
+            &answer,
+            &steps,
+            Some(elapsed),
+            completed,
+            (!out.usage.is_empty()).then_some(&out.usage),
+        )
     );
     Ok(0)
 }

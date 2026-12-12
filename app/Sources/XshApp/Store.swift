@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 
 /// Runs the bundled `xsh` binary. All settings logic lives there.
 enum XshCLI {
@@ -77,15 +78,194 @@ extension Notification.Name {
 final class Store: ObservableObject {
     static let shared = Store()
 
+    /// Sane fallback defaults mirroring `rushy-config`, used until live state
+    /// loads and to highlight modified settings in Preferences.
+    static let defaults: [String: Any] = [
+        // updates
+        "updates.auto_check": true,
+        // window
+        "window.columns": 120,
+        "window.rows": 34,
+        "window.opacity": 100,
+        "window.blur": false,
+        "window.padding": 6,
+        "window.appearance": "system",
+        "window.light_theme": "",
+        "window.dark_theme": "",
+        "window.titlebar": "native",
+        "window.tab_bar": "auto",
+        "window.always_on_top": false,
+        "window.quit_when_last_closed": false,
+        "window.dim_inactive_panes": false,
+        "window.restore_session": true,
+        "window.confirm_close": "processes",
+        "window.on_exit": "close",
+        "window.new_tab_directory": "previous",
+        "window.custom_directory": "",
+        "window.quick_terminal": false,
+        "window.translucent_cells": false,
+        // font
+        "font.family": "",
+        "font.size": 13,
+        "font.line_spacing": 100,
+        "font.smoothing": true,
+        "font.bright_bold": true,
+        "font.custom_block_glyphs": true,
+        "font.min_contrast": 1,
+        "font.ligatures": true,
+        // colors
+        "colors.background": "",
+        "colors.foreground": "",
+        "colors.cursor": "",
+        "colors.selection": "",
+        "colors.ansi": [String](),
+        // terminal
+        "terminal.shell": "",
+        "terminal.args": [String](),
+        "terminal.login_shell": true,
+        "terminal.env": [String](),
+        "terminal.term": "xterm-256color",
+        "terminal.scrollback": 10_000,
+        "terminal.cursor_style": "block",
+        "terminal.cursor_blink": true,
+        "terminal.option_as_meta": true,
+        "terminal.mouse_reporting": true,
+        "terminal.copy_on_select": false,
+        "terminal.paste_warning": true,
+        "terminal.clipboard_read": false,
+        "terminal.bell": "visual",
+        "terminal.links": "command_click",
+        "terminal.backspace_ctrl_h": false,
+        "terminal.scroll_speed": 100,
+        "terminal.scroller": "overlay",
+        "terminal.gpu": true,
+        "terminal.notify_silent": false,
+        // keys
+        "keys.global_hotkey": "",
+        "keys.new_window": "cmd+n",
+        "keys.new_tab": "cmd+t",
+        "keys.close": "cmd+w",
+        "keys.split_right": "cmd+d",
+        "keys.split_down": "cmd+shift+d",
+        "keys.equalize_panes": "cmd+ctrl+e",
+        "keys.next_pane": "cmd+]",
+        "keys.previous_pane": "cmd+[",
+        "keys.focus_left": "cmd+alt+left",
+        "keys.focus_right": "cmd+alt+right",
+        "keys.focus_up": "cmd+alt+up",
+        "keys.focus_down": "cmd+alt+down",
+        "keys.next_tab": "cmd+shift+]",
+        "keys.previous_tab": "cmd+shift+[",
+        "keys.find": "cmd+f",
+        "keys.find_next": "cmd+g",
+        "keys.find_previous": "cmd+shift+g",
+        "keys.clear_scrollback": "cmd+k",
+        "keys.reset": "cmd+alt+r",
+        "keys.font_bigger": "cmd+=",
+        "keys.font_smaller": "cmd+-",
+        "keys.font_reset": "cmd+0",
+        "keys.fullscreen": "cmd+ctrl+f",
+        "keys.settings": "cmd+,",
+        "keys.zoom_pane": "cmd+shift+return",
+        "keys.jump_prev_prompt": "cmd+up",
+        "keys.jump_next_prompt": "cmd+down",
+        "keys.copy_last_output": "cmd+shift+c",
+        "keys.broadcast_input": "cmd+shift+i",
+        "keys.reopen_tab": "cmd+shift+t",
+        "keys.rename_tab": "cmd+shift+r",
+        "keys.quick_select": "cmd+shift+o",
+        "keys.swap_pane": "cmd+ctrl+s",
+        "keys.detach_pane": "cmd+ctrl+d",
+        "keys.resize_left": "cmd+ctrl+left",
+        "keys.resize_right": "cmd+ctrl+right",
+        "keys.resize_up": "cmd+ctrl+up",
+        "keys.resize_down": "cmd+ctrl+down",
+        // shell
+        "shell.capture_stderr": true,
+        "shell.edit_mode": "emacs",
+        "shell.autosuggest": true,
+        "shell.auto_cd": true,
+        "shell.cdpath": [String](),
+        "shell.confirm_exit_with_jobs": true,
+        "shell.notify_after_secs": 10,
+        "shell.terminal_integration": true,
+        "shell.ssh_integration": true,
+        "shell.suggest_typos": true,
+        "shell.rc_file": "init.xsh",
+        "shell.import_rc": "auto",
+        // ui
+        "ui.theme": "neon",
+        "ui.screen_reader": false,
+        "ui.no_color": false,
+        "ui.status_bar": true,
+        "ui.hot_reload": true,
+        "ui.highlight": true,
+        "ui.right_prompt": true,
+        "ui.transient_prompt": false,
+        // mux
+        "mux.prefix": "C-b",
+        "mux.shell": "",
+        // bundles
+        "bundles.allow_hooks": true,
+        "bundles.disabled": [String](),
+        // history
+        "history.enabled": true,
+        "history.editor_entries": 5_000,
+        "history.key_source": "auto",
+        "history.ignore_dups": true,
+        "history.ignore_space": true,
+        // ai
+        "ai.default.provider": "openai",
+        "ai.default.model": "",
+        "ai.default.temperature": 0.2,
+        "ai.default.max_tokens": 4096,
+        "ai.default.max_context_tokens": 32_000,
+        "ai.default.safety_review": true,
+        "ai.default.approve_each_step": true,
+        "ai.default.autopilot": false,
+        "ai.context.listing": true,
+        "ai.context.shell": true,
+        "ai.context.bundles": true,
+        "ai.context.git_status": true,
+        "ai.context.history": 20,
+    ]
+
+    private struct PendingWrite {
+        let work: DispatchWorkItem
+        let args: [String]
+        let value: Any
+    }
+
+    private struct WatchPaths {
+        let configFile: String
+        let aiFile: String
+        let configDir: String
+        let themesDir: String
+        let bundlesDir: String
+
+        var isEmpty: Bool {
+            configFile.isEmpty && aiFile.isEmpty && themesDir.isEmpty && bundlesDir.isEmpty
+        }
+    }
+
+    private static var cacheURL: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches")
+        return base.appendingPathComponent("xsh/app-state.json")
+    }
+
     @Published private(set) var root: [String: Any] = [:]
     @Published var error: String?
 
     private let writer = DispatchQueue(label: "xsh.settings.writer")
-    private var pending: [String: (work: DispatchWorkItem, value: Any)] = [:]
+    private var pending: [String: PendingWrite] = [:]
     private var inFlight: [String: (id: UUID, value: Any)] = [:]
     private var flat: [String: Any] = [:]
     private var lastOut = Data()
-    private var watchedFiles: [String] = []
+    private var watchPaths = WatchPaths(configFile: "", aiFile: "", configDir: "", themesDir: "", bundlesDir: "")
+    private var watchedDirsKey = ""
+    private var dirSources: [DispatchSourceFileSystemObject] = []
+    private var watchDebounce: DispatchWorkItem?
     private var stamp = ""
     private var timer: Timer?
 
@@ -103,9 +283,14 @@ final class Store: ObservableObject {
     var version: String { root["version"] as? String ?? "" }
     var saveError: String? { error ?? (root["config_error"] as? String) }
 
+    var profilesStamp: String {
+        guard let data = try? JSONSerialization.data(withJSONObject: profiles, options: [.sortedKeys]) else { return "" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     func path(_ name: String) -> String { paths[name] as? String ?? "" }
 
-    func value(_ key: String) -> Any? { flat[key] }
+    func value(_ key: String) -> Any? { flat[key] ?? Self.defaults[key] }
 
     func bool(_ key: String) -> Bool { value(key) as? Bool ?? false }
     func int(_ key: String) -> Int { (value(key) as? NSNumber)?.intValue ?? 0 }
@@ -113,28 +298,64 @@ final class Store: ObservableObject {
     func string(_ key: String) -> String { value(key) as? String ?? "" }
     func strings(_ key: String) -> [String] { value(key) as? [String] ?? [] }
 
+    /// Whether `key` currently differs from its built-in default.
+    func isModified(_ key: String) -> Bool {
+        guard let def = Self.defaults[key], let cur = value(key) else { return false }
+        if key == "font.family", let s = cur as? String, s == "Consolas", !Fonts.fixedPitchFamilies.contains("Consolas") {
+            return false
+        }
+        if let b1 = cur as? Bool, let b2 = def as? Bool { return b1 != b2 }
+        if let n1 = cur as? NSNumber, let n2 = def as? NSNumber {
+            return abs(n1.doubleValue - n2.doubleValue) > 0.0001
+        }
+        if let s1 = cur as? String, let s2 = def as? String { return s1 != s2 }
+        if let a1 = cur as? [String], let a2 = def as? [String] { return a1 != a2 }
+        return false
+    }
+
     // MARK: Load
 
     func start() {
-        reloadNow()
-        let files = currentWatchFiles()
+        loadCachedState()
+        let wp = currentWatchPaths()
         writer.async { [weak self] in
-            self?.watchedFiles = files
-            self?.stamp = Self.fileStamp(for: files)
+            guard let self else { return }
+            self.watchPaths = wp
+            self.stamp = Self.fileStamp(for: wp)
+            self.rebuildDirectoryWatchers(for: wp)
         }
+        reload()
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.poll() }
         t.tolerance = 0.3
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
 
-    func reloadNow() {
-        apply(XshCLI.run(["app", "state"]))
+    private func loadCachedState() {
+        guard let data = try? Data(contentsOf: Self.cacheURL),
+              let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return }
+        root = parsed
+        flat = Self.flatten(parsed)
+        lastOut = data
+    }
+
+    private static func writeCache(_ data: Data) {
+        let url = cacheURL
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Non-fatal: cache is best-effort.
+        }
     }
 
     func reload() {
         writer.async { [weak self] in
             let r = XshCLI.run(["app", "state"])
+            if r.status == 0, !r.out.isEmpty {
+                Self.writeCache(r.out)
+            }
             DispatchQueue.main.async { self?.apply(r) }
         }
     }
@@ -169,33 +390,121 @@ final class Store: ObservableObject {
         // A value still waiting to be saved wins over the older value on disk.
         for (key, f) in inFlight { Self.put(&next, key, f.value) }
         for (key, p) in pending { Self.put(&next, key, p.value) }
+
+        let changed = !NSDictionary(dictionary: next).isEqual(to: root)
+        let wp = WatchPaths(
+            configFile: (next["paths"] as? [String: Any])?["config_file"] as? String ?? "",
+            aiFile: (next["paths"] as? [String: Any])?["ai_file"] as? String ?? "",
+            configDir: (next["paths"] as? [String: Any])?["config_dir"] as? String ?? "",
+            themesDir: (next["paths"] as? [String: Any])?["themes_dir"] as? String ?? "",
+            bundlesDir: ((next["paths"] as? [String: Any])?["config_dir"] as? String).map { $0 + "/bundles" } ?? "")
+        writer.async { [weak self] in
+            guard let self else { return }
+            self.watchPaths = wp
+            self.stamp = Self.fileStamp(for: wp)
+            self.rebuildDirectoryWatchers(for: wp)
+        }
+        guard changed else { return }
         root = next
         flat = Self.flatten(next)
-        let files = currentWatchFiles()
-        writer.async { [weak self] in self?.watchedFiles = files }
         NotificationCenter.default.post(name: .xshSettingsChanged, object: nil)
     }
 
-    private func currentWatchFiles() -> [String] {
-        ["config_file", "ai_file", "themes_dir"].map { path($0) } + [path("config_dir") + "/bundles"]
+    private func currentWatchPaths() -> WatchPaths {
+        let cfgDir = path("config_dir")
+        return WatchPaths(
+            configFile: path("config_file"),
+            aiFile: path("ai_file"),
+            configDir: cfgDir,
+            themesDir: path("themes_dir"),
+            bundlesDir: cfgDir.isEmpty ? "" : cfgDir + "/bundles")
     }
 
-    private static func fileStamp(for files: [String]) -> String {
+    private func rebuildDirectoryWatchers(for wp: WatchPaths) {
+        let dirs = [wp.configDir, wp.themesDir, wp.bundlesDir].filter { !$0.isEmpty }
+        let key = dirs.joined(separator: "|")
+        guard key != watchedDirsKey else { return }
+        watchedDirsKey = key
+        dirSources.forEach { $0.cancel() }
+        dirSources = []
+        for dir in dirs {
+            let fd = open(dir, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let src = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .delete, .extend, .attrib],
+                queue: writer)
+            src.setEventHandler { [weak self] in
+                self?.scheduleImmediatePoll()
+            }
+            src.setCancelHandler { close(fd) }
+            src.resume()
+            dirSources.append(src)
+        }
+    }
+
+    private func scheduleImmediatePoll() {
+        watchDebounce?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.checkChangesOnWriter()
+        }
+        watchDebounce = item
+        writer.asyncAfter(deadline: .now() + 0.12, execute: item)
+    }
+
+    /// Computes a deterministic stamp covering config files, every theme `*.toml`,
+    /// and every `bundles/*/bundle.toml` so edits to existing files hot-reload.
+    private static func fileStamp(for wp: WatchPaths) -> String {
         let fm = FileManager.default
-        return files.map { f in
-            let d = (try? fm.attributesOfItem(atPath: f))?[.modificationDate] as? Date
-            return String(d?.timeIntervalSince1970 ?? 0)
-        }.joined(separator: "|")
+        var parts: [String] = []
+        func record(_ path: String) {
+            guard !path.isEmpty else { return }
+            if let attrs = try? fm.attributesOfItem(atPath: path) {
+                let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                parts.append("\(path)=\(mtime):\(size)")
+            } else {
+                parts.append("\(path)=0")
+            }
+        }
+        record(wp.configFile)
+        record(wp.aiFile)
+        if !wp.themesDir.isEmpty {
+            record(wp.themesDir)
+            if let names = try? fm.contentsOfDirectory(atPath: wp.themesDir) {
+                for name in names.sorted() where name.hasSuffix(".toml") {
+                    record(wp.themesDir + "/" + name)
+                }
+            }
+        }
+        if !wp.bundlesDir.isEmpty {
+            record(wp.bundlesDir)
+            if let names = try? fm.contentsOfDirectory(atPath: wp.bundlesDir) {
+                for name in names.sorted() where !name.hasPrefix(".") {
+                    let sub = wp.bundlesDir + "/" + name
+                    record(sub)
+                    record(sub + "/bundle.toml")
+                }
+            }
+        }
+        return parts.joined(separator: "|")
+    }
+
+    private func checkChangesOnWriter() {
+        guard !watchPaths.isEmpty else { return }
+        let now = Self.fileStamp(for: watchPaths)
+        guard now != stamp else { return }
+        stamp = now
+        let r = XshCLI.run(["app", "state"])
+        if r.status == 0, !r.out.isEmpty {
+            Self.writeCache(r.out)
+        }
+        DispatchQueue.main.async { [weak self] in self?.apply(r) }
     }
 
     private func poll() {
         writer.async { [weak self] in
-            guard let self, !self.watchedFiles.isEmpty else { return }
-            let now = Self.fileStamp(for: self.watchedFiles)
-            guard now != self.stamp else { return }
-            self.stamp = now
-            let r = XshCLI.run(["app", "state"])
-            DispatchQueue.main.async { self.apply(r) }
+            self?.checkChangesOnWriter()
         }
     }
 
@@ -247,11 +556,9 @@ final class Store: ObservableObject {
             self.pending[key] = nil
             let token = UUID()
             self.inFlight[key] = (token, value)
-            self.save(args) { _ in
-                if self.inFlight[key]?.id == token { self.inFlight[key] = nil }
-            }
+            self.save(args, clearingInFlight: (key, token))
         }
-        pending[key] = (work, value)
+        pending[key] = PendingWrite(work: work, args: args, value: value)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
@@ -259,20 +566,62 @@ final class Store: ObservableObject {
     func unset(_ key: String) {
         pending[key]?.work.cancel()
         pending[key] = nil
+        inFlight[key] = nil
+        lastOut = Data()
+        if let def = Self.defaults[key] {
+            Self.put(&root, key, def)
+            flat[key] = def
+            NotificationCenter.default.post(name: .xshSettingsChanged, object: nil)
+        }
         let isAI = key.hasPrefix("ai.")
         save(isAI ? ["app", "ai-unset", String(key.dropFirst(3))] : ["config", "unset", key])
     }
 
-    func save(_ args: [String], stdin: Data? = nil, done: ((XshCLI.Result) -> Void)? = nil) {
+    func save(
+        _ args: [String],
+        stdin: Data? = nil,
+        clearingInFlight: (key: String, token: UUID)? = nil,
+        done: ((XshCLI.Result) -> Void)? = nil
+    ) {
         writer.async { [weak self] in
             let r = XshCLI.run(args, stdin: stdin)
             let state = XshCLI.run(["app", "state"])
-            if let self { self.stamp = Self.fileStamp(for: self.watchedFiles) }
+            if state.status == 0, !state.out.isEmpty {
+                Self.writeCache(state.out)
+            }
+            if let self { self.stamp = Self.fileStamp(for: self.watchPaths) }
             DispatchQueue.main.async {
                 guard let self else { return }
+                // Clear inFlight BEFORE apply(state) so failed/rejected writes roll back cleanly.
+                if let clear = clearingInFlight, self.inFlight[clear.key]?.id == clear.token {
+                    self.inFlight[clear.key] = nil
+                }
                 self.error = r.status == 0 ? nil : r.err.trimmingCharacters(in: .whitespacesAndNewlines)
                 self.apply(state)
                 done?(r)
+            }
+        }
+    }
+
+    /// Flushes any debounced writes synchronously before application termination.
+    func flushPendingWrites() {
+        let items = pending.values.map { item -> [String] in
+            item.work.cancel()
+            return item.args
+        }
+        pending.removeAll()
+        inFlight.removeAll()
+        guard !items.isEmpty else {
+            writer.sync {}
+            return
+        }
+        writer.sync {
+            for args in items {
+                _ = XshCLI.run(args, timeout: 5)
+            }
+            let state = XshCLI.run(["app", "state"], timeout: 5)
+            if state.status == 0, !state.out.isEmpty {
+                Self.writeCache(state.out)
             }
         }
     }

@@ -48,6 +48,14 @@ struct Eval<'a, 't> {
     is_set: &'a dyn Fn(&str) -> bool,
     depth: usize,
     skip: u32,
+    rematch: Option<Vec<String>>,
+    saw_regex: bool,
+}
+
+/// Result of evaluating a test expression, including any `=~` captures.
+pub(crate) struct EvalOut {
+    pub(crate) matched: bool,
+    pub(crate) rematch: Option<Vec<String>>,
 }
 
 /// Evaluates a test expression. `dbl` selects `[[ ]]` rules.
@@ -58,8 +66,22 @@ pub(crate) fn eval(
     options: &Options,
     is_set: &dyn Fn(&str) -> bool,
 ) -> Result<bool, String> {
+    Ok(eval_with_rematch(toks, dbl, cwd, options, is_set)?.matched)
+}
+
+/// Evaluates a test expression and reports any `BASH_REMATCH` captures from `=~`.
+pub(crate) fn eval_with_rematch(
+    toks: &[Tok<'_>],
+    dbl: bool,
+    cwd: &Path,
+    options: &Options,
+    is_set: &dyn Fn(&str) -> bool,
+) -> Result<EvalOut, String> {
     if toks.is_empty() {
-        return Ok(false);
+        return Ok(EvalOut {
+            matched: false,
+            rematch: None,
+        });
     }
     let mut e = Eval {
         toks,
@@ -70,10 +92,15 @@ pub(crate) fn eval(
         is_set,
         depth: 0,
         skip: 0,
+        rematch: None,
+        saw_regex: false,
     };
     let v = e.or()?;
     match e.toks.get(e.pos) {
-        None => Ok(v),
+        None => Ok(EvalOut {
+            matched: v,
+            rematch: e.saw_regex.then(|| e.rematch.unwrap_or_default()),
+        }),
         Some(t) => Err(format!("unexpected `{}`", t.text)),
     }
 }
@@ -188,16 +215,19 @@ impl Eval<'_, '_> {
         clippy::many_single_char_names,
         reason = "a and b are the two operands"
     )]
-    fn binary(&self, lhs: &Tok<'_>, op: &str, rhs: &Tok<'_>) -> Result<bool, String> {
+    fn binary(&mut self, lhs: &Tok<'_>, op: &str, rhs: &Tok<'_>) -> Result<bool, String> {
         let int = |s: &str| {
             s.trim()
                 .parse::<i64>()
                 .map_err(|_| format!("{s}: integer expression expected"))
         };
         let (a, b) = (lhs.text.as_ref(), rhs.text.as_ref());
+        let nocase = self.options.nocasematch;
         Ok(match op {
-            "=" | "==" if self.dbl => glob::matches(rhs.pattern.as_deref().unwrap_or(b), a),
-            "!=" if self.dbl => !glob::matches(rhs.pattern.as_deref().unwrap_or(b), a),
+            "=" | "==" if self.dbl => {
+                glob::matches_opt(rhs.pattern.as_deref().unwrap_or(b), a, nocase)
+            }
+            "!=" if self.dbl => !glob::matches_opt(rhs.pattern.as_deref().unwrap_or(b), a, nocase),
             "=" | "==" => a == b,
             "!=" => a != b,
             "<" => a < b,
@@ -222,7 +252,13 @@ impl Eval<'_, '_> {
                 }
             }
             "-ef" => same_file(&self.cwd.join(a), &self.cwd.join(b)),
-            "=~" => crate::regex::is_match(b, a)?,
+            "=~" => {
+                self.saw_regex = true;
+                let caps = crate::regex::captures(b, a, nocase)?;
+                let hit = caps.is_some();
+                self.rematch = caps;
+                hit
+            }
             _ => return Err(format!("{op}: unknown operator")),
         })
     }

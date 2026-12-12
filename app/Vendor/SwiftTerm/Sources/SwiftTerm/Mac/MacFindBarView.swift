@@ -15,6 +15,8 @@ final class TerminalFindBarView: NSVisualEffectView, NSSearchFieldDelegate {
     var onOptionsChanged: ((SearchOptions) -> Void)?
 
     private let searchField = NSSearchField()
+    // xsh vendor patch: live match counter ("3 / 12")
+    private let matchCountLabel = NSTextField(labelWithString: "")
     private let previousButton = NSButton()
     private let nextButton = NSButton()
     private let closeButton = NSButton()
@@ -49,6 +51,23 @@ final class TerminalFindBarView: NSVisualEffectView, NSSearchFieldDelegate {
         window?.makeFirstResponder(searchField)
     }
 
+    // xsh vendor patch: update match summary label
+    func setMatchSummary(index: Int, total: Int, termIsEmpty: Bool) {
+        if termIsEmpty {
+            matchCountLabel.stringValue = ""
+            matchCountLabel.isHidden = true
+        } else if total == 0 {
+            matchCountLabel.stringValue = "0 / 0"
+            matchCountLabel.textColor = .systemRed
+            matchCountLabel.isHidden = false
+        } else {
+            let suffix = total >= 1000 ? "+" : ""
+            matchCountLabel.stringValue = "\(index) / \(total)\(suffix)"
+            matchCountLabel.textColor = .secondaryLabelColor
+            matchCountLabel.isHidden = false
+        }
+    }
+
     private func setup() {
         wantsLayer = true
         material = .popover
@@ -65,6 +84,14 @@ final class TerminalFindBarView: NSVisualEffectView, NSSearchFieldDelegate {
         searchField.action = #selector(searchFieldAction)
         searchField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         searchField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        // xsh vendor patch: live match count label
+        matchCountLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        matchCountLabel.textColor = .secondaryLabelColor
+        matchCountLabel.alignment = .right
+        matchCountLabel.isHidden = true
+        matchCountLabel.setContentHuggingPriority(.required, for: .horizontal)
+        matchCountLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         configureButton(previousButton, symbol: "chevron.up", tooltip: "Previous")
         previousButton.target = self
@@ -84,6 +111,8 @@ final class TerminalFindBarView: NSVisualEffectView, NSSearchFieldDelegate {
 
         let stack = NSStackView(views: [
             searchField,
+            // xsh vendor patch: live match count label
+            matchCountLabel,
             previousButton,
             nextButton,
             caseSensitiveButton,

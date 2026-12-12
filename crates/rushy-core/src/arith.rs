@@ -1,7 +1,7 @@
 //! Shell arithmetic: `$(( ))`, `(( ))`, and `for (( ))`.
 
 use crate::parser::is_var_name;
-use crate::state::ShellState;
+use crate::state::{ArrayKind, ShellState};
 
 const MAX_DEPTH: usize = 64;
 
@@ -48,11 +48,15 @@ pub(crate) enum BinOp {
 pub(crate) enum Expr {
     Num(i64),
     Var(String),
+    Index(String, Box<Self>),
     Unary(UnaryOp, Box<Self>),
     PreInc(String, i64),
     PostInc(String, i64),
+    PreIncIndex(String, Box<Self>, i64),
+    PostIncIndex(String, Box<Self>, i64),
     Bin(BinOp, Box<Self>, Box<Self>),
     Assign(String, Option<BinOp>, Box<Self>),
+    AssignIndex(String, Box<Self>, Option<BinOp>, Box<Self>),
     Ternary(Box<Self>, Box<Self>, Box<Self>),
     Comma(Box<Self>, Box<Self>),
 }
@@ -193,6 +197,8 @@ impl<'a> Lexer<'a> {
             (b'=', _, _) => "=",
             (b'(', _, _) => "(",
             (b')', _, _) => ")",
+            (b'[', _, _) => "[",
+            (b']', _, _) => "]",
             (b',', _, _) => ",",
             _ => {
                 let c = self.src[self.pos..].chars().next().unwrap_or_default();
@@ -217,6 +223,29 @@ struct Parser<'a> {
     cur: Option<Tok<'a>>,
     peek: Option<Tok<'a>>,
     depth: usize,
+}
+
+#[derive(Clone, Copy)]
+enum AssignKind {
+    Plain,
+    Compound(BinOp),
+}
+
+fn assign_op(op: &str) -> Option<AssignKind> {
+    Some(match op {
+        "=" => AssignKind::Plain,
+        "+=" => AssignKind::Compound(BinOp::Add),
+        "-=" => AssignKind::Compound(BinOp::Sub),
+        "*=" => AssignKind::Compound(BinOp::Mul),
+        "/=" => AssignKind::Compound(BinOp::Div),
+        "%=" => AssignKind::Compound(BinOp::Rem),
+        "<<=" => AssignKind::Compound(BinOp::Shl),
+        ">>=" => AssignKind::Compound(BinOp::Shr),
+        "&=" => AssignKind::Compound(BinOp::BitAnd),
+        "^=" => AssignKind::Compound(BinOp::BitXor),
+        "|=" => AssignKind::Compound(BinOp::BitOr),
+        _ => return None,
+    })
 }
 
 impl Parser<'_> {
@@ -264,31 +293,24 @@ impl Parser<'_> {
     }
 
     fn assignment(&mut self) -> Result<Expr, String> {
-        if let (Some(Tok::Name(name)), Some(Tok::Op(op))) = (self.cur, self.peek) {
-            let bin = match op {
-                "=" => Some(None),
-                "+=" => Some(Some(BinOp::Add)),
-                "-=" => Some(Some(BinOp::Sub)),
-                "*=" => Some(Some(BinOp::Mul)),
-                "/=" => Some(Some(BinOp::Div)),
-                "%=" => Some(Some(BinOp::Rem)),
-                "<<=" => Some(Some(BinOp::Shl)),
-                ">>=" => Some(Some(BinOp::Shr)),
-                "&=" => Some(Some(BinOp::BitAnd)),
-                "^=" => Some(Some(BinOp::BitXor)),
-                "|=" => Some(Some(BinOp::BitOr)),
-                _ => None,
+        let lhs = self.ternary()?;
+        if let Some(kind) = self.peek_op().and_then(assign_op) {
+            let op = match kind {
+                AssignKind::Plain => None,
+                AssignKind::Compound(b) => Some(b),
             };
-            if let Some(bin) = bin {
-                self.advance()?;
-                self.advance()?;
-                self.enter()?;
-                let rhs = self.assignment();
-                self.leave();
-                return Ok(Expr::Assign(name.to_owned(), bin, Box::new(rhs?)));
-            }
+            self.advance()?;
+            self.enter()?;
+            let rhs = self.assignment();
+            self.leave();
+            let rhs = Box::new(rhs?);
+            return match lhs {
+                Expr::Var(name) => Ok(Expr::Assign(name, op, rhs)),
+                Expr::Index(name, idx) => Ok(Expr::AssignIndex(name, idx, op, rhs)),
+                _ => Err("attempted assignment to non-variable".into()),
+            };
         }
-        self.ternary()
+        Ok(lhs)
     }
 
     fn ternary(&mut self) -> Result<Expr, String> {
@@ -363,8 +385,19 @@ impl Parser<'_> {
                 let Some(Tok::Name(name)) = self.cur else {
                     return Err(format!("`{op}` needs a variable"));
                 };
+                let name = name.to_owned();
                 self.advance()?;
-                return Ok(Expr::PreInc(name.to_owned(), delta));
+                if self.eat("[")? {
+                    self.enter()?;
+                    let idx = self.comma();
+                    self.leave();
+                    let idx = idx?;
+                    if !self.eat("]")? {
+                        return Err("expected `]`".into());
+                    }
+                    return Ok(Expr::PreIncIndex(name, Box::new(idx), delta));
+                }
+                return Ok(Expr::PreInc(name, delta));
             }
         }
         for (sym, op) in [
@@ -390,13 +423,29 @@ impl Parser<'_> {
                 Ok(Expr::Num(n))
             }
             Some(Tok::Name(name)) => {
+                let name = name.to_owned();
                 self.advance()?;
-                if self.eat("++")? {
-                    Ok(Expr::PostInc(name.to_owned(), 1))
+                if self.eat("[")? {
+                    self.enter()?;
+                    let idx = self.comma();
+                    self.leave();
+                    let idx = idx?;
+                    if !self.eat("]")? {
+                        return Err("expected `]`".into());
+                    }
+                    if self.eat("++")? {
+                        Ok(Expr::PostIncIndex(name, Box::new(idx), 1))
+                    } else if self.eat("--")? {
+                        Ok(Expr::PostIncIndex(name, Box::new(idx), -1))
+                    } else {
+                        Ok(Expr::Index(name, Box::new(idx)))
+                    }
+                } else if self.eat("++")? {
+                    Ok(Expr::PostInc(name, 1))
                 } else if self.eat("--")? {
-                    Ok(Expr::PostInc(name.to_owned(), -1))
+                    Ok(Expr::PostInc(name, -1))
                 } else {
-                    Ok(Expr::Var(name.to_owned()))
+                    Ok(Expr::Var(name))
                 }
             }
             Some(Tok::Op("(")) => {
@@ -444,26 +493,47 @@ fn parse_depth(expr: &str, depth: usize) -> Result<Expr, String> {
     }
 }
 
-fn read_var(name: &str, state: &mut ShellState, depth: usize) -> Result<i64, String> {
-    if let Some(raw) = state.var(name) {
-        let value = raw.trim();
-        if value.is_empty() {
-            return Ok(0);
-        }
-        if let Some(n) = parse_fast_decimal(value) {
-            return Ok(n);
-        }
-        if let Ok(n) = number(value) {
-            return Ok(n);
-        }
-        let owned = value.to_owned();
-        return eval_depth(&owned, state, depth + 1);
+fn eval_str_value(raw: &str, state: &mut ShellState, depth: usize) -> Result<i64, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Ok(0);
     }
-    if name == "RANDOM"
-        && let Some(raw) = state.lookup_cow(name)
-        && let Some(n) = parse_fast_decimal(&raw)
-    {
+    if let Some(n) = parse_fast_decimal(value) {
         return Ok(n);
+    }
+    if let Ok(n) = number(value) {
+        return Ok(n);
+    }
+    let owned = value.to_owned();
+    eval_depth(&owned, state, depth + 1)
+}
+
+fn is_dynamic_numeric(name: &str) -> bool {
+    matches!(
+        name,
+        "RANDOM" | "SECONDS" | "LINENO" | "PPID" | "UID" | "EUID"
+    )
+}
+
+fn read_var(name: &str, state: &mut ShellState, depth: usize) -> Result<i64, String> {
+    if let Some(raw) = state.var(name).map(str::to_owned) {
+        return eval_str_value(&raw, state, depth);
+    }
+    if let Some(raw) = state.lookup_cow(name).map(std::borrow::Cow::into_owned) {
+        return eval_str_value(&raw, state, depth);
+    }
+    if state.options().nounset {
+        return Err(format!("{name}: unbound variable"));
+    }
+    Ok(0)
+}
+
+fn read_index(name: &str, idx: i64, state: &mut ShellState, depth: usize) -> Result<i64, String> {
+    if let Some(raw) = state.get_indexed_elem(name, idx) {
+        return eval_str_value(&raw, state, depth);
+    }
+    if state.options().nounset {
+        return Err(format!("{name}[{idx}]: unbound variable"));
     }
     Ok(0)
 }
@@ -476,6 +546,37 @@ fn assign_var(name: &str, v: i64, state: &mut ShellState) -> Result<i64, String>
         return Err(format!("{name}: readonly variable"));
     }
     state.set_var_i64(name, v);
+    Ok(v)
+}
+
+fn resolve_write_index(name: &str, idx: i64, state: &ShellState) -> Result<usize, String> {
+    if idx >= 0 {
+        return usize::try_from(idx).map_err(|_| format!("{name}: bad array subscript"));
+    }
+    let max_plus_one = match state.array(name) {
+        Some(ArrayKind::Indexed(m)) => m.keys().next_back().map_or(0, |k| k + 1),
+        _ => 0,
+    };
+    let resolved = i64::try_from(max_plus_one)
+        .ok()
+        .and_then(|b| b.checked_add(idx))
+        .and_then(|v| usize::try_from(v).ok());
+    resolved.ok_or_else(|| format!("{name}: bad array subscript"))
+}
+
+fn assign_index(name: &str, idx: i64, v: i64, state: &mut ShellState) -> Result<i64, String> {
+    if !is_var_name(name) {
+        return Err(format!("`{name}`: not assignable"));
+    }
+    if state.is_readonly(name) {
+        return Err(format!("{name}: readonly variable"));
+    }
+    if matches!(state.array(name), Some(ArrayKind::Assoc(_))) {
+        state.set_assoc_elem(name, idx.to_string(), v.to_string());
+    } else {
+        let pos = resolve_write_index(name, idx, state)?;
+        state.set_indexed_elem(name, pos, v.to_string());
+    }
     Ok(v)
 }
 
@@ -536,7 +637,8 @@ fn inc_var(
     if state.is_readonly(name) {
         return Err(format!("{name}: readonly variable"));
     }
-    if name != "RANDOM"
+    if !is_dynamic_numeric(name)
+        && state.array(name).is_none()
         && let Some(res) = state.try_modify_var_i64(name, parse_fast_decimal, |cur| {
             let next = cur.wrapping_add(delta);
             Ok((next, if post { cur } else { next }))
@@ -550,10 +652,29 @@ fn inc_var(
     Ok(if post { cur } else { next })
 }
 
+fn inc_index(
+    name: &str,
+    idx_expr: &Expr,
+    delta: i64,
+    post: bool,
+    state: &mut ShellState,
+    depth: usize,
+) -> Result<i64, String> {
+    let idx = eval_node(idx_expr, state, depth)?;
+    let cur = read_index(name, idx, state, depth)?;
+    let next = cur.wrapping_add(delta);
+    assign_index(name, idx, next, state)?;
+    Ok(if post { cur } else { next })
+}
+
 fn eval_node(expr: &Expr, state: &mut ShellState, depth: usize) -> Result<i64, String> {
     match expr {
         Expr::Num(n) => Ok(*n),
         Expr::Var(name) => read_var(name, state, depth),
+        Expr::Index(name, idx_expr) => {
+            let idx = eval_node(idx_expr, state, depth)?;
+            read_index(name, idx, state, depth)
+        }
         Expr::Unary(op, inner) => {
             let v = eval_node(inner, state, depth)?;
             Ok(match op {
@@ -565,6 +686,8 @@ fn eval_node(expr: &Expr, state: &mut ShellState, depth: usize) -> Result<i64, S
         }
         Expr::PreInc(name, delta) => inc_var(name, *delta, false, state, depth),
         Expr::PostInc(name, delta) => inc_var(name, *delta, true, state, depth),
+        Expr::PreIncIndex(name, idx, delta) => inc_index(name, idx, *delta, false, state, depth),
+        Expr::PostIncIndex(name, idx, delta) => inc_index(name, idx, *delta, true, state, depth),
         Expr::Bin(BinOp::Or, lhs, rhs) => {
             if eval_node(lhs, state, depth)? != 0 {
                 return Ok(1);
@@ -594,7 +717,8 @@ fn eval_node(expr: &Expr, state: &mut ShellState, depth: usize) -> Result<i64, S
             if state.is_readonly(name) {
                 return Err(format!("{name}: readonly variable"));
             }
-            if name != "RANDOM"
+            if !is_dynamic_numeric(name)
+                && state.array(name).is_none()
                 && let Some(res) = state.try_modify_var_i64(name, parse_fast_decimal, |cur| {
                     let next = apply_bin(*op, cur, rhs_val)?;
                     Ok((next, next))
@@ -605,6 +729,18 @@ fn eval_node(expr: &Expr, state: &mut ShellState, depth: usize) -> Result<i64, S
             let cur = read_var(name, state, depth)?;
             let next = apply_bin(*op, cur, rhs_val)?;
             assign_var(name, next, state)
+        }
+        Expr::AssignIndex(name, idx_expr, None, rhs) => {
+            let idx = eval_node(idx_expr, state, depth)?;
+            let v = eval_node(rhs, state, depth)?;
+            assign_index(name, idx, v, state)
+        }
+        Expr::AssignIndex(name, idx_expr, Some(op), rhs) => {
+            let idx = eval_node(idx_expr, state, depth)?;
+            let rhs_val = eval_node(rhs, state, depth)?;
+            let cur = read_index(name, idx, state, depth)?;
+            let next = apply_bin(*op, cur, rhs_val)?;
+            assign_index(name, idx, next, state)
         }
         Expr::Ternary(cond, a, b) => {
             if eval_node(cond, state, depth)? != 0 {
@@ -674,7 +810,22 @@ mod tests {
         assert_eq!(eval("x++", &mut s)?, 7);
         assert_eq!(eval("++x", &mut s)?, 9);
         assert_eq!(eval("unset_var + 1", &mut s)?, 1);
+        s.set_indexed_array("a", vec!["10".into(), "20".into()]);
+        assert_eq!(eval("a[0] + a[1]", &mut s)?, 30);
+        assert_eq!(eval("a[1] += 5", &mut s)?, 25);
+        assert_eq!(eval("++a[0]", &mut s)?, 11);
         Ok(())
+    }
+
+    #[test]
+    fn honors_nounset_in_arithmetic() {
+        let mut s = st();
+        s.options_mut().nounset = true;
+        assert!(eval("missing + 1", &mut s).is_err());
+        assert!(eval("missing++", &mut s).is_err());
+        assert!(eval("missing += 1", &mut s).is_err());
+        assert_eq!(eval("x = 5", &mut s), Ok(5));
+        assert_eq!(eval("x + 1", &mut s), Ok(6));
     }
 
     #[test]

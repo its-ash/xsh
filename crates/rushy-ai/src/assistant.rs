@@ -1,14 +1,33 @@
-//! High-level AI actions: suggest, explain, fix, and the combined safety check.
+//! High-level AI actions: suggest, explain, fix, multi-turn chat, and the
+//! combined safety check.
+
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::mpsc;
 
 use crate::context::{Context, redact_secrets};
-use crate::provider::{AiProvider, AiRequest, ChatMessage, ToolSpec, tail};
-use crate::safety::{Verdict, check_command};
+use crate::provider::{AiProvider, AiRequest, ChatMessage, TokenUsage, ToolSpec, tail};
+use crate::safety::{Verdict, check_command_with_aliases, is_trivially_safe_readonly};
 use crate::{Result, prompts};
 
 const STDERR_LIMIT: usize = 4_000;
+
+/// Reserves headroom for conversation and tool turns by capping shell context
+/// rendering to at most ~40% of `max_context_tokens`.
+const fn system_context_budget(max_context_tokens: u32) -> u32 {
+    let forty_pct = max_context_tokens.saturating_mul(2) / 5;
+    if forty_pct < 128 {
+        if max_context_tokens < 128 {
+            max_context_tokens
+        } else {
+            128
+        }
+    } else {
+        forty_pct
+    }
+}
 
 /// A proposed command.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -70,6 +89,8 @@ impl Default for Settings {
 /// Wraps a provider with rushy's prompts and safety checks.
 pub struct Assistant<'a> {
     provider: &'a dyn AiProvider,
+    review_provider: Option<&'a dyn AiProvider>,
+    aliases: Option<&'a BTreeMap<String, String>>,
     settings: Settings,
 }
 
@@ -77,8 +98,12 @@ impl std::fmt::Debug for Assistant<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Assistant")
             .field("provider", &self.provider.name())
+            .field(
+                "review_provider",
+                &self.review_provider.map(AiProvider::name),
+            )
             .field("settings", &self.settings)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -126,17 +151,67 @@ pub fn run_command_tool() -> ToolSpec {
     }
 }
 
+fn trim_history_to_budget(
+    system_bytes: usize,
+    history: &[ChatMessage],
+    user_bytes: usize,
+    max_context_tokens: u32,
+) -> Vec<ChatMessage> {
+    let budget = usize::try_from(max_context_tokens)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(4);
+    let mut used = system_bytes.saturating_add(user_bytes);
+    let mut kept = Vec::new();
+    for msg in history.iter().rev() {
+        let size = msg.content.len();
+        if used.saturating_add(size) > budget {
+            break;
+        }
+        used = used.saturating_add(size);
+        kept.push(msg.clone());
+    }
+    kept.reverse();
+    kept
+}
+
 impl<'a> Assistant<'a> {
     /// An assistant using `provider`.
     #[must_use]
     pub fn new(provider: &'a dyn AiProvider, settings: Settings) -> Self {
-        Self { provider, settings }
+        Self {
+            provider,
+            review_provider: None,
+            aliases: None,
+            settings,
+        }
     }
 
-    /// The provider.
+    /// Configures a dedicated provider (e.g. a faster/cheaper `review_model`)
+    /// for second-opinion safety reviews.
+    #[must_use]
+    pub fn with_review_provider(mut self, review_provider: &'a dyn AiProvider) -> Self {
+        self.review_provider = Some(review_provider);
+        self
+    }
+
+    /// Configures active shell aliases used when checking commands in
+    /// [`Self::check`].
+    #[must_use]
+    pub fn with_aliases(mut self, aliases: &'a BTreeMap<String, String>) -> Self {
+        self.aliases = Some(aliases);
+        self
+    }
+
+    /// The primary provider.
     #[must_use]
     pub fn provider(&self) -> &'a dyn AiProvider {
         self.provider
+    }
+
+    /// The provider used for safety reviews (falls back to [`Self::provider`]).
+    #[must_use]
+    pub fn review_provider(&self) -> &'a dyn AiProvider {
+        self.review_provider.unwrap_or(self.provider)
     }
 
     /// Settings.
@@ -145,12 +220,14 @@ impl<'a> Assistant<'a> {
         self.settings
     }
 
-    /// Builds a request with the system prompt plus context.
+    /// Builds a request with the system prompt plus shell context capped to ~40%
+    /// of `max_context_tokens` so conversation turns retain headroom.
     #[must_use]
     pub fn request(&self, system: &str, ctx: &Context, messages: Vec<ChatMessage>) -> AiRequest {
+        let ctx_budget = system_context_budget(self.settings.max_context_tokens);
         let mut all = vec![ChatMessage::system(format!(
             "{system}\n\n# Shell context\n{}",
-            ctx.render(self.settings.max_context_tokens)
+            ctx.render(ctx_budget)
         ))];
         all.extend(messages);
         AiRequest {
@@ -164,7 +241,11 @@ impl<'a> Assistant<'a> {
     /// Request for natural language to command.
     #[must_use]
     pub fn suggest_request(&self, nl: &str, ctx: &Context) -> AiRequest {
-        self.request(prompts::NL_TO_COMMAND, ctx, vec![ChatMessage::user(nl)])
+        self.request(
+            prompts::NL_TO_COMMAND,
+            ctx,
+            vec![ChatMessage::user(redact_secrets(nl))],
+        )
     }
 
     /// Turns natural language into a command.
@@ -173,14 +254,40 @@ impl<'a> Assistant<'a> {
     ///
     /// Fails if the provider fails.
     pub async fn suggest(&self, nl: &str, ctx: &Context) -> Result<Suggestion> {
+        self.suggest_stream(nl, ctx, None).await.map(|(s, _)| s)
+    }
+
+    /// Turns natural language into a command, optionally streaming text deltas
+    /// and returning token usage when reported.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the provider fails.
+    pub async fn suggest_stream(
+        &self,
+        nl: &str,
+        ctx: &Context,
+        on_delta: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<(Suggestion, Option<TokenUsage>)> {
         let res = self
             .provider
-            .complete(self.suggest_request(nl, ctx))
+            .complete_stream(self.suggest_request(nl, ctx), on_delta)
             .await?;
-        Ok(json_object(&res.content).unwrap_or_else(|| Suggestion {
+        let suggestion = json_object(&res.content).unwrap_or_else(|| Suggestion {
             command: first_command_line(&res.content),
             explanation: String::new(),
-        }))
+        });
+        Ok((suggestion, res.usage))
+    }
+
+    /// Request for explaining a command or answering a question.
+    #[must_use]
+    pub fn explain_request(&self, command: &str, ctx: &Context) -> AiRequest {
+        self.request(
+            prompts::EXPLAIN,
+            ctx,
+            vec![ChatMessage::user(redact_secrets(command))],
+        )
     }
 
     /// Explains a command in plain English.
@@ -189,8 +296,92 @@ impl<'a> Assistant<'a> {
     ///
     /// Fails if the provider fails.
     pub async fn explain(&self, command: &str, ctx: &Context) -> Result<String> {
-        let req = self.request(prompts::EXPLAIN, ctx, vec![ChatMessage::user(command)]);
-        Ok(self.provider.complete(req).await?.content.trim().to_owned())
+        self.explain_stream(command, ctx, None)
+            .await
+            .map(|(text, _)| text)
+    }
+
+    /// Explains a command or answers a question, streaming text deltas to
+    /// `on_delta` when `Some` and returning token usage when reported.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the provider fails.
+    pub async fn explain_stream(
+        &self,
+        command: &str,
+        ctx: &Context,
+        on_delta: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<(String, Option<TokenUsage>)> {
+        let req = self.explain_request(command, ctx);
+        let res = self.provider.complete_stream(req, on_delta).await?;
+        Ok((res.content.trim().to_owned(), res.usage))
+    }
+
+    /// Request for a multi-turn chat message, trimming older `history` turns
+    /// when needed to fit within `max_context_tokens`.
+    #[must_use]
+    pub fn chat_request(
+        &self,
+        ctx: &Context,
+        history: &[ChatMessage],
+        user_msg: &str,
+    ) -> AiRequest {
+        let ctx_budget = system_context_budget(self.settings.max_context_tokens);
+        let sys = ChatMessage::system(format!(
+            "{}\n\n# Shell context\n{}",
+            prompts::CHAT,
+            ctx.render(ctx_budget)
+        ));
+        let user = ChatMessage::user(redact_secrets(user_msg));
+        let trimmed = trim_history_to_budget(
+            sys.content.len(),
+            history,
+            user.content.len(),
+            self.settings.max_context_tokens,
+        );
+        let mut all = Vec::with_capacity(trimmed.len() + 2);
+        all.push(sys);
+        all.extend(trimmed);
+        all.push(user);
+        AiRequest {
+            messages: all,
+            tools: Vec::new(),
+            temperature: self.settings.temperature,
+            max_tokens: self.settings.max_tokens,
+        }
+    }
+
+    /// Executes one multi-turn chat turn with optional token streaming.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the provider fails.
+    pub async fn chat_turn(
+        &self,
+        ctx: &Context,
+        history: &[ChatMessage],
+        user_msg: &str,
+        on_delta: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<(String, Option<TokenUsage>)> {
+        let req = self.chat_request(ctx, history, user_msg);
+        let res = self.provider.complete_stream(req, on_delta).await?;
+        Ok((res.content.trim().to_owned(), res.usage))
+    }
+
+    /// Alias for [`Self::chat_turn`] for streaming multi-turn conversations.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the provider fails.
+    pub async fn chat_stream(
+        &self,
+        ctx: &Context,
+        history: &[ChatMessage],
+        user_msg: &str,
+        on_delta: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<(String, Option<TokenUsage>)> {
+        self.chat_turn(ctx, history, user_msg, on_delta).await
     }
 
     /// Request for `ai fix`.
@@ -216,14 +407,30 @@ impl<'a> Assistant<'a> {
     ///
     /// Fails if the provider fails.
     pub async fn fix(&self, failure: &Failure, ctx: &Context) -> Result<Suggestion> {
+        self.fix_stream(failure, ctx, None).await.map(|(s, _)| s)
+    }
+
+    /// Suggests a fix for a failed command, streaming text deltas when `Some`
+    /// and returning token usage when reported.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the provider fails.
+    pub async fn fix_stream(
+        &self,
+        failure: &Failure,
+        ctx: &Context,
+        on_delta: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<(Suggestion, Option<TokenUsage>)> {
         let res = self
             .provider
-            .complete(self.fix_request(failure, ctx))
+            .complete_stream(self.fix_request(failure, ctx), on_delta)
             .await?;
-        Ok(json_object(&res.content).unwrap_or(Suggestion {
+        let suggestion = json_object(&res.content).unwrap_or(Suggestion {
             command: String::new(),
             explanation: res.content.trim().to_owned(),
-        }))
+        });
+        Ok((suggestion, res.usage))
     }
 
     /// Request for the second-opinion review.
@@ -232,42 +439,70 @@ impl<'a> Assistant<'a> {
         self.request(
             prompts::SAFETY_REVIEW,
             ctx,
-            vec![ChatMessage::user(format!("Command: {command}"))],
+            vec![ChatMessage::user(format!(
+                "Command: {}",
+                redact_secrets(command)
+            ))],
         )
     }
 
-    /// Rule guard first, then (if enabled) the LLM review. An unclear or failed
-    /// review blocks the command.
-    pub async fn check(&self, command: &str, ctx: &Context) -> Verdict {
-        let rules = check_command(command);
-        if !rules.is_allowed() || !self.settings.safety_review {
-            return rules;
+    pub(crate) fn check_rules(&self, command: &str) -> Verdict {
+        match self.aliases {
+            Some(aliases) => check_command_with_aliases(command, aliases),
+            None => check_command_with_aliases(command, &BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn needs_llm_review(&self, command: &str) -> bool {
+        self.settings.safety_review && !is_trivially_safe_readonly(command)
+    }
+
+    pub(crate) async fn review_with_llm_usage(
+        &self,
+        command: &str,
+        ctx: &Context,
+    ) -> (Verdict, Option<TokenUsage>) {
         match self
-            .provider
+            .review_provider()
             .complete(self.review_request(command, ctx))
             .await
         {
-            Ok(res) => match json_object::<Review>(&res.content) {
-                Some(r) if r.safe => Verdict::Allow,
-                Some(r) => Verdict::Block {
-                    rule: "llm-review",
-                    reason: if r.reason.is_empty() {
-                        "the safety review flagged this command".into()
-                    } else {
-                        r.reason
+            Ok(res) => {
+                let verdict = match json_object::<Review>(&res.content) {
+                    Some(r) if r.safe => Verdict::Allow,
+                    Some(r) => Verdict::Block {
+                        rule: "llm-review",
+                        reason: if r.reason.is_empty() {
+                            "the safety review flagged this command".into()
+                        } else {
+                            r.reason
+                        },
                     },
-                },
-                None => Verdict::Block {
+                    None => Verdict::Block {
+                        rule: "llm-review",
+                        reason: "the safety review gave no clear answer".into(),
+                    },
+                };
+                (verdict, res.usage)
+            }
+            Err(e) => (
+                Verdict::Block {
                     rule: "llm-review",
-                    reason: "the safety review gave no clear answer".into(),
+                    reason: format!("the safety review failed: {e}"),
                 },
-            },
-            Err(e) => Verdict::Block {
-                rule: "llm-review",
-                reason: format!("the safety review failed: {e}"),
-            },
+                None,
+            ),
         }
+    }
+
+    /// Rule guard first, then (if enabled and the command is not trivially safe
+    /// read-only) the LLM review. An unclear or failed review blocks the command.
+    pub async fn check(&self, command: &str, ctx: &Context) -> Verdict {
+        let rules = self.check_rules(command);
+        if !rules.is_allowed() || !self.needs_llm_review(command) {
+            return rules;
+        }
+        self.review_with_llm_usage(command, ctx).await.0
     }
 }
 
@@ -298,5 +533,13 @@ mod tests {
         assert_eq!(first_command_line("  pwd  \nmore"), "pwd");
         assert_eq!(first_command_line(""), "");
         assert_eq!(first_command_line("```"), "");
+    }
+
+    #[test]
+    fn system_context_budget_leaves_turn_headroom() {
+        assert_eq!(system_context_budget(8_000), 3_200);
+        assert_eq!(system_context_budget(1_000), 400);
+        assert_eq!(system_context_budget(200), 128);
+        assert_eq!(system_context_budget(64), 64);
     }
 }

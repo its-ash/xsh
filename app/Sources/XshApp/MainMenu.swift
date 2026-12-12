@@ -13,9 +13,16 @@ enum MainMenu {
         return i
     }
 
-    private static func fixed(_ title: String, _ action: Selector?, _ key: String, _ mods: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+    private static func fixed(
+        _ title: String,
+        _ action: Selector?,
+        _ key: String,
+        _ mods: NSEvent.ModifierFlags = .command,
+        tag: Int = 0
+    ) -> NSMenuItem {
         let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
         i.keyEquivalentModifierMask = mods
+        i.tag = tag
         return i
     }
 
@@ -53,26 +60,40 @@ enum MainMenu {
 
         let newWindow = item("New Window", #selector(AppDelegate.newWindow(_:)), key: "new_window")
         let newTab = item("New Tab", #selector(AppDelegate.newTab(_:)), key: "new_tab")
+        let reopenTab = item("Reopen Closed Tab", #selector(AppDelegate.reopenClosedTab(_:)), key: "reopen_tab")
         newWindow.target = d
         newTab.target = d
-        var shell = [newWindow, newTab]
+        reopenTab.target = d
+        var shell: [NSMenuItem] = [
+            newWindow,
+            newTab,
+            item("Duplicate Tab", #selector(w.duplicateTab(_:))),
+            reopenTab,
+            item("Rename Tab…", #selector(w.renameTab(_:)), key: "rename_tab"),
+        ]
         if !profiles.isEmpty {
-            let list = { (title: String, action: Selector) -> NSMenuItem in
+            let list = { (title: String, action: Selector, target: AnyObject?) -> NSMenuItem in
                 top(title, profiles.map { name in
                     let i = NSMenuItem(title: name, action: action, keyEquivalent: "")
-                    i.target = d
+                    i.target = target
                     i.representedObject = name
                     return i
                 })
             }
-            shell.append(list("New Tab with Profile", #selector(AppDelegate.newTabWithProfile(_:))))
-            shell.append(list("New Window with Profile", #selector(AppDelegate.newWindowWithProfile(_:))))
+            shell.append(list("New Tab with Profile", #selector(AppDelegate.newTabWithProfile(_:)), d))
+            shell.append(list("New Window with Profile", #selector(AppDelegate.newWindowWithProfile(_:)), d))
+            shell.append(list("Split Right with Profile", #selector(w.splitRightWithProfile(_:)), nil))
+            shell.append(list("Split Down with Profile", #selector(w.splitDownWithProfile(_:)), nil))
         }
         shell += [
             sep(),
             item("Split Right", #selector(w.splitRight(_:)), key: "split_right"),
             item("Split Down", #selector(w.splitDown(_:)), key: "split_down"),
+            item("Zoom Pane", #selector(w.toggleZoomPane(_:)), key: "zoom_pane"),
+            item("Swap Pane", #selector(w.swapPane(_:)), key: "swap_pane"),
+            item("Detach Pane to New Tab", #selector(w.detachPane(_:)), key: "detach_pane"),
             item("Make Panes Equal", #selector(w.equalizePanes(_:)), key: "equalize_panes"),
+            item("Broadcast Input to All Panes", #selector(w.toggleBroadcastInput(_:)), key: "broadcast_input"),
             sep(),
             item("Close", #selector(w.closePane(_:)), key: "close"),
         ]
@@ -81,12 +102,18 @@ enum MainMenu {
         let findPanel = NSSelectorFromString("performFindPanelAction:")
         bar.addItem(top("Edit", [
             fixed("Copy", #selector(NSText.copy(_:)), "c"),
+            item("Copy Last Command Output", #selector(w.copyLastOutput(_:)), key: "copy_last_output"),
             fixed("Paste", #selector(NSText.paste(_:)), "v"),
             fixed("Select All", #selector(NSText.selectAll(_:)), "a"),
             sep(),
             item("Find…", findPanel, key: "find", tag: Int(NSFindPanelAction.showFindPanel.rawValue)),
             item("Find Next", findPanel, key: "find_next", tag: Int(NSFindPanelAction.next.rawValue)),
             item("Find Previous", findPanel, key: "find_previous", tag: Int(NSFindPanelAction.previous.rawValue)),
+            fixed("Use Selection for Find", findPanel, "e", .command, tag: Int(NSFindPanelAction.setFindString.rawValue)),
+            item("Quick Select Hints", #selector(w.quickSelect(_:)), key: "quick_select"),
+            sep(),
+            item("Jump to Previous Prompt", #selector(w.jumpPrevPrompt(_:)), key: "jump_prev_prompt"),
+            item("Jump to Next Prompt", #selector(w.jumpNextPrompt(_:)), key: "jump_next_prompt"),
             sep(),
             item("Clear Scrollback", #selector(w.clearScrollback(_:)), key: "clear_scrollback"),
             item("Reset Terminal", #selector(w.resetTerminal(_:)), key: "reset"),
@@ -113,6 +140,11 @@ enum MainMenu {
             item("Pane to the Right", #selector(w.focusRight(_:)), key: "focus_right"),
             item("Pane Above", #selector(w.focusUp(_:)), key: "focus_up"),
             item("Pane Below", #selector(w.focusDown(_:)), key: "focus_down"),
+            sep(),
+            item("Resize Pane Left", #selector(w.resizeLeft(_:)), key: "resize_left"),
+            item("Resize Pane Right", #selector(w.resizeRight(_:)), key: "resize_right"),
+            item("Resize Pane Up", #selector(w.resizeUp(_:)), key: "resize_up"),
+            item("Resize Pane Down", #selector(w.resizeDown(_:)), key: "resize_down"),
         ])
         bar.addItem(windowMenu)
         NSApp.windowsMenu = windowMenu.submenu

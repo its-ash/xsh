@@ -28,8 +28,11 @@ pub enum Error {
     /// JSON encoding or decoding failed.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    /// `ai.toml` has an invalid setting value.
+    #[error("invalid AI config: {0}")]
+    InvalidConfig(String),
     /// No API key is configured or the keychain entry is missing.
-    #[error("no API key for {0}; set it in ai.toml or the OS keychain")]
+    #[error("no API key for {0}")]
     NoApiKey(String),
     /// The OS keychain failed.
     #[error("keychain error: {0}")]

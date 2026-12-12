@@ -31,12 +31,15 @@ pub use config::{
 pub use context::{Context, redact_secrets};
 pub use error::{Error, Result};
 pub use provider::{
-    AiProvider, AiRequest, AiResponse, ChatMessage, Role, StopReason, ToolCall, ToolSpec, tail,
+    AiProvider, AiRequest, AiResponse, ChatMessage, Role, StopReason, StreamEvent, TokenUsage,
+    ToolCall, ToolSpec, tail,
 };
 pub use providers::{
-    AnthropicProvider, MockProvider, OllamaProvider, OpenAiProvider, from_config, list_models,
+    AnthropicProvider, MockProvider, OllamaProvider, OpenAiProvider, from_config,
+    from_config_with_env, list_models, review_provider_from_config,
+    review_provider_from_config_with_env,
 };
-pub use safety::{Verdict, check_command};
+pub use safety::{Verdict, check_command, check_command_with_aliases, is_trivially_safe_readonly};
 pub use transcript::{KEYRING_SERVICE, Transcript, TranscriptStore};
 
 impl From<&config::AiConfig> for Settings {

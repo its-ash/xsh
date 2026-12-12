@@ -8,7 +8,7 @@ use rand::RngCore as _;
 use rushy_history::crypto::{Cipher, Key, KeySource};
 use serde::{Deserialize, Serialize};
 
-use crate::provider::ChatMessage;
+use crate::provider::{ChatMessage, TokenUsage};
 use crate::{Error, Result};
 
 /// Keychain service for the transcript key.
@@ -18,14 +18,54 @@ const AAD: &[u8] = b"rushy-ai-transcript";
 /// A saved interaction.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transcript {
-    /// `suggest`, `explain`, `fix`, or `agent`.
+    /// `suggest`, `explain`, `fix`, `chat`, or `agent`.
     pub kind: String,
     /// Start time, ms since the epoch.
     pub ts: i64,
     /// Provider name.
     pub provider: String,
+    /// Model name, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Token usage for the interaction, if reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
     /// Messages, including the final reply.
     pub messages: Vec<ChatMessage>,
+}
+
+impl Transcript {
+    /// Creates a transcript without optional metadata.
+    #[must_use]
+    pub fn new(
+        kind: impl Into<String>,
+        ts: i64,
+        provider: impl Into<String>,
+        messages: Vec<ChatMessage>,
+    ) -> Self {
+        Self {
+            kind: kind.into(),
+            ts,
+            provider: provider.into(),
+            model: None,
+            usage: None,
+            messages,
+        }
+    }
+
+    /// Attaches the model name to this transcript.
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    /// Attaches token usage to this transcript.
+    #[must_use]
+    pub fn with_usage(mut self, usage: Option<TokenUsage>) -> Self {
+        self.usage = usage;
+        self
+    }
 }
 
 /// Writes transcripts as sealed files under a directory.
@@ -214,12 +254,30 @@ mod tests {
             kind: "agent".into(),
             ts,
             provider: "mock".into(),
+            model: None,
+            usage: None,
             messages: Vec::new(),
         };
         let p10 = store.save(&mk(10))?;
         let p10_1 = store.save(&mk(10))?;
         let p9 = store.save(&mk(9))?;
         assert_eq!(store.list(), vec![p9, p10, p10_1]);
+        Ok(())
+    }
+
+    #[test]
+    fn loads_legacy_transcript_without_model_or_usage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = Key::generate();
+        let store = TranscriptStore::new(dir.path(), &key);
+        let legacy = br#"{"kind":"explain","ts":42,"provider":"openai","messages":[]}"#;
+        let sealed = Cipher::new(&key).seal(legacy, AAD)?;
+        let path = dir.path().join("42-explain.bin");
+        std::fs::write(&path, sealed)?;
+        let loaded = store.load(&path)?;
+        assert_eq!(loaded.kind, "explain");
+        assert_eq!(loaded.model, None);
+        assert_eq!(loaded.usage, None);
         Ok(())
     }
 }

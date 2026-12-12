@@ -10,6 +10,53 @@ use crate::{Error, Result};
 
 const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
+/// Compact base64 serialization for raw terminal byte payloads.
+///
+/// Serializes as a standard base64 string (3–4x smaller than JSON integer
+/// arrays) and accepts both base64 strings and legacy byte arrays when
+/// deserializing.
+mod base64_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BytesVisitor;
+
+        impl<'de> de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a base64 string or byte sequence")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                STANDARD.decode(v).map_err(E::custom)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(BytesVisitor)
+    }
+}
+
 /// Messages a client sends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -27,7 +74,7 @@ pub enum ClientMsg {
         cwd: Option<String>,
     },
     /// Keyboard input for the focused pane.
-    Input(Vec<u8>),
+    Input(#[serde(with = "base64_bytes")] Vec<u8>),
     /// The client terminal changed size.
     Resize {
         /// Pane area width.
@@ -49,9 +96,11 @@ pub enum ServerMsg {
     /// Current layout of the attached session.
     View(View),
     /// Full redraw for one pane.
-    Snapshot(PaneId, Vec<u8>),
+    Snapshot(PaneId, #[serde(with = "base64_bytes")] Vec<u8>),
     /// Incremental output for one pane.
-    Output(PaneId, Vec<u8>),
+    Output(PaneId, #[serde(with = "base64_bytes")] Vec<u8>),
+    /// Scrollback history lines (oldest first) for one pane.
+    Scrollback(PaneId, Vec<String>),
     /// The client was detached.
     Detached,
     /// The attached session ended.
@@ -127,6 +176,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn byte_payloads_serialize_as_compact_base64() -> Result<()> {
+        let input = serde_json::to_string(&ClientMsg::Input(b"ls\r".to_vec()))?;
+        assert_eq!(input, r#"{"Input":"bHMN"}"#);
+        let out = serde_json::to_string(&ServerMsg::Output(PaneId(3), b"\x1b[31mhi".to_vec()))?;
+        assert_eq!(out, r#"{"Output":[3,"G1szMW1oaQ=="]}"#);
+        let snap = serde_json::to_string(&ServerMsg::Snapshot(PaneId(1), vec![255; 120]))?;
+        assert!(snap.len() < 200, "expected compact base64, got {snap}");
+        let decoded: ServerMsg = serde_json::from_str(&snap)?;
+        assert_eq!(decoded, ServerMsg::Snapshot(PaneId(1), vec![255; 120]));
+        // Legacy byte array format still deserializes cleanly.
+        let legacy: ClientMsg = serde_json::from_str(r#"{"Input":[108,115,13]}"#)?;
+        assert_eq!(legacy, ClientMsg::Input(b"ls\r".to_vec()));
+        Ok(())
+    }
+
     async fn read_raw(bytes: &[u8]) -> Result<Option<ClientMsg>> {
         let (mut a, mut b) = tokio::io::duplex(1024);
         a.write_all(bytes).await?;
@@ -164,7 +229,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_writes_are_refused() -> Result<()> {
         let mut sink = Vec::new();
-        let huge = ClientMsg::Input(vec![255; (MAX_FRAME / 4) as usize]);
+        let huge = ClientMsg::Input(vec![255; MAX_FRAME as usize]);
         assert!(matches!(
             write_frame(&mut sink, &huge).await,
             Err(Error::Protocol(_))

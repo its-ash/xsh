@@ -312,6 +312,7 @@ fn match_compiled(pat: &[P], text: &[char], nocase: bool) -> bool {
 }
 
 /// Whether `text` matches the whole pattern `pat`.
+#[cfg(test)]
 pub(crate) fn matches(pat: &str, text: &str) -> bool {
     matches_opt(pat, text, false)
 }
@@ -414,6 +415,17 @@ fn join(prefix: &str, name: &str) -> String {
     }
 }
 
+fn dir_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = std::fs::metadata(path).ok()?;
+    m.is_dir().then(|| (m.dev(), m.ino()))
+}
+
+fn entry_is_dir(e: &std::fs::DirEntry) -> bool {
+    e.file_type()
+        .is_ok_and(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir()))
+}
+
 fn entries(dir: &Path) -> Vec<(String, bool)> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -421,7 +433,7 @@ fn entries(dir: &Path) -> Vec<(String, bool)> {
     rd.filter_map(|e| {
         let e = e.ok()?;
         let name = e.file_name().into_string().ok()?;
-        let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+        let is_dir = entry_is_dir(&e);
         Some((name, is_dir))
     })
     .collect()
@@ -478,7 +490,7 @@ pub(crate) fn expand(pat: &str, cwd: &Path, opts: GlobOpts) -> Vec<String> {
                 if !visible(&name, comp, opts) {
                     continue;
                 }
-                if !last && !e.file_type().is_ok_and(|t| t.is_dir()) {
+                if !last && !entry_is_dir(&e) {
                     continue;
                 }
                 if compiled.matches_str(&name, opts.nocase) {
@@ -501,6 +513,10 @@ fn walk(prefix: &str, dir: &Path, opts: GlobOpts, out: &mut Vec<String>, last: b
     if !last || !prefix.is_empty() {
         out.push(prefix.to_owned());
     }
+    let mut seen = std::collections::HashSet::new();
+    if let Some(id) = dir_id(dir) {
+        seen.insert(id);
+    }
     let mut stack: Vec<(String, PathBuf)> = vec![(prefix.to_owned(), dir.to_path_buf())];
     while let Some((pre, d)) = stack.pop() {
         for (name, is_dir) in entries(&d) {
@@ -509,7 +525,10 @@ fn walk(prefix: &str, dir: &Path, opts: GlobOpts, out: &mut Vec<String>, last: b
             }
             let p = join(&pre, &name);
             if is_dir {
-                stack.push((p.clone(), d.join(&name)));
+                let child = d.join(&name);
+                if dir_id(&child).is_none_or(|id| seen.insert(id)) {
+                    stack.push((p.clone(), child));
+                }
                 out.push(p);
             } else if last {
                 out.push(p);

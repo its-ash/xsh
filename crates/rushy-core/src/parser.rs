@@ -1,11 +1,10 @@
 //! Quote-aware parser for command lines.
 //!
 //! [`parse_program`] builds the full syntax tree ([`crate::ast`]): lists,
-//! `&&`/`||`, `!`, pipelines, subshells, groups, `if`, `for`, `while`,
-//! `until`, `case`, `(( ))`, `[[ ]]`, functions, every redirection form
-//! (including here-documents), command, arithmetic, and process
-//! substitution, and `${...}` operators. Aliases expand at command
-//! positions.
+//! `&&`/`||`, `!`, `time`, pipelines, subshells, groups, `if`, `for`, `select`,
+//! `while`, `until`, `case`, `(( ))`, `[[ ]]`, functions, every redirection
+//! form (including here-documents), arrays, command, arithmetic, and process
+//! substitution, and `${...}` operators. Aliases expand at command positions.
 //!
 //! [`parse`] is the older flat view: plain pipelines of simple commands.
 //! It rejects any construct that the flat view cannot show, so callers that
@@ -14,13 +13,13 @@
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    AndOr, Assign, CaseArm, CaseEnd, Command, Compound, Connector, Item, List, Param, ParamOp,
-    Pipe, Redir, RedirOp, ReplaceMode, Seg, Simple,
+    AndOr, ArrayItem, Assign, CaseArm, CaseEnd, Command, Compound, Connector, Item, List, Param,
+    ParamOp, Pipe, Redir, RedirOp, ReplaceMode, Seg, Simple,
 };
-use crate::{Error, Result};
+use crate::{Error, Result, Span};
 
 const MAX_ALIAS_EXPANSIONS: usize = 64;
-const MAX_DEPTH: usize = 200;
+const MAX_DEPTH: usize = 128;
 
 /// One piece of a word, before expansion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +122,9 @@ pub struct Pipeline {
 /// Reserved words that end a list.
 const CLOSERS: &[&str] = &["then", "else", "elif", "fi", "do", "done", "esac", "}"];
 
+/// Builtins whose arguments may contain compound array literals `name=(...)`.
+const DECL_BUILTINS: &[&str] = &["declare", "typeset", "local", "readonly", "export"];
+
 /// Parses a command line into flat pipelines, expanding aliases at command
 /// positions.
 ///
@@ -130,10 +132,10 @@ const CLOSERS: &[&str] = &["then", "else", "elif", "fi", "do", "done", "esac", "
 ///
 /// Returns [`Error::Incomplete`] for input that needs more lines (an
 /// unclosed quote, a trailing `\` or `|`, `if` without `fi`, an open
-/// here-document), and [`Error::Parse`] for malformed input or for syntax
-/// that flat pipelines cannot show (`&&`, `||`, compound commands,
-/// functions, command substitution, `${...}` operators, and redirections
-/// other than `<`, `>`, `>>`).
+/// here-document), and [`Error::Parse`] / [`Error::ParseAt`] for malformed
+/// input or for syntax that flat pipelines cannot show (`&&`, `||`, compound
+/// commands, functions, command substitution, `${...}` operators, arrays,
+/// `time`, and redirections other than `<`, `>`, `>>`).
 ///
 /// # Examples
 ///
@@ -153,6 +155,9 @@ pub fn parse(input: &str, aliases: &BTreeMap<String, String>) -> Result<Vec<Pipe
         let pipe = item.and_or.first;
         if pipe.negated {
             return Err(unsupported("`!`"));
+        }
+        if pipe.timed {
+            return Err(unsupported("`time`"));
         }
         let commands = pipe
             .commands
@@ -175,8 +180,14 @@ fn flat_command(cmd: Command) -> Result<SimpleCommand> {
     let Command::Simple(s) = cmd else {
         return Err(unsupported("a compound command"));
     };
+    if !s.decl_arrays.is_empty() {
+        return Err(unsupported("an array assignment"));
+    }
     let mut words = Vec::with_capacity(s.assigns.len() + s.words.len());
     for a in s.assigns {
+        if a.index.is_some() || a.array.is_some() {
+            return Err(unsupported("an array assignment"));
+        }
         let op = if a.append { "+=" } else { "=" };
         let mut w = flat_word(&a.value)?;
         w.parts
@@ -221,6 +232,8 @@ fn flat_word(word: &crate::ast::Word) -> Result<Word> {
                     Param {
                         name,
                         op: ParamOp::Plain,
+                        subscript: None,
+                        keys: false,
                     },
                 ..
             } => WordPart::Var(name.clone()),
@@ -259,7 +272,7 @@ fn merge_literals(parts: &mut Vec<WordPart>) {
 /// # Errors
 ///
 /// Returns [`Error::Incomplete`] when more input is needed and
-/// [`Error::Parse`] for malformed input.
+/// [`Error::ParseAt`] / [`Error::Parse`] for malformed input.
 ///
 /// # Examples
 ///
@@ -277,9 +290,120 @@ fn parse_program_at(input: &str, aliases: &BTreeMap<String, String>, depth: usiz
     let mut p = Parser::with_depth(input, aliases, depth);
     let list = p.list()?;
     p.blank();
-    match p.peek() {
-        None => Ok(list),
-        Some(_) => Err(Error::Parse(format!("unexpected `{}`", p.token_text()))),
+    if p.peek().is_none() {
+        Ok(list)
+    } else {
+        let tok = p.token_text();
+        let hint = match tok.as_str() {
+            ")" => Some("check for a missing `(` or quote the `)`".to_owned()),
+            "}" => Some("check for a missing `{` or quote the `}`".to_owned()),
+            "fi" | "done" | "esac" | "then" | "elif" | "else" | "do" => Some(format!(
+                "`{tok}` closes a compound command that was never opened"
+            )),
+            _ => None,
+        };
+        Err(p.err_at(
+            p.pos,
+            tok.chars().count(),
+            format!("unexpected `{tok}`"),
+            hint,
+        ))
+    }
+}
+
+/// Streaming single-pass script parser that parses one top-level command item
+/// at a time so alias definitions take effect on subsequent commands in O(N)
+/// total time.
+pub(crate) struct ScriptParser {
+    s: Vec<char>,
+    pos: usize,
+    line_num: usize,
+    line_pos: usize,
+}
+
+impl ScriptParser {
+    pub(crate) fn new(input: &str) -> Self {
+        Self {
+            s: input.chars().collect(),
+            pos: 0,
+            line_num: 1,
+            line_pos: 0,
+        }
+    }
+
+    pub(crate) fn next_item(&mut self, aliases: &BTreeMap<String, String>) -> Result<Option<Item>> {
+        let mut p = Parser {
+            s: std::mem::take(&mut self.s),
+            pos: self.pos,
+            aliases,
+            active: Vec::new(),
+            expansions: 0,
+            alias_next: false,
+            depth: 0,
+            line_num: self.line_num,
+            line_pos: self.line_pos,
+        };
+        p.blank();
+        while p.eat_op(Op::Newline) || p.eat_op(Op::Semi) {}
+        p.blank();
+        if p.peek().is_none() {
+            self.s = p.s;
+            self.pos = p.pos;
+            self.line_num = p.line_num;
+            self.line_pos = p.line_pos;
+            return Ok(None);
+        }
+        let line = p.current_line();
+        let res = (|| -> Result<Item> {
+            if let Some(op) = p.peek_op()
+                && matches!(op, Op::RParen | Op::DSemi | Op::SemiAmp | Op::DSemiAmp)
+            {
+                let tok = op.text().to_owned();
+                return Err(p.err_at(
+                    p.pos,
+                    tok.chars().count(),
+                    format!("unexpected `{tok}`"),
+                    None,
+                ));
+            }
+            if let Some(w) = p.peek_plain()
+                && CLOSERS.contains(&w.as_str())
+            {
+                return Err(p.err_at(
+                    p.pos,
+                    w.chars().count(),
+                    format!("unexpected `{w}`"),
+                    Some(format!(
+                        "`{w}` closes a compound command that was never opened"
+                    )),
+                ));
+            }
+            let and_or = p.and_or()?;
+            let background = p.eat_op(Op::Amp);
+            let sep = background || p.eat_op(Op::Semi) || p.eat_op(Op::Newline);
+            if !sep {
+                p.blank();
+                if p.peek().is_some() {
+                    let tok = p.token_text();
+                    return Err(p.err_at(
+                        p.pos,
+                        tok.chars().count(),
+                        format!("unexpected `{tok}`"),
+                        None,
+                    ));
+                }
+            }
+            Ok(Item {
+                and_or,
+                background,
+                line,
+            })
+        })();
+        self.s = p.s;
+        self.pos = p.pos;
+        self.line_num = p.line_num;
+        self.line_pos = p.line_pos;
+        res.map(Some)
     }
 }
 
@@ -301,11 +425,11 @@ fn is_meta(c: char) -> bool {
 }
 
 fn push_lit(segs: &mut Vec<Seg>, c: char, quoted: bool) {
-    if let Some(Seg::Lit { text, quoted: q }) = segs.last_mut() {
-        if *q == quoted {
-            text.push(c);
-            return;
-        }
+    if let Some(Seg::Lit { text, quoted: q }) = segs.last_mut()
+        && *q == quoted
+    {
+        text.push(c);
+        return;
     }
     segs.push(Seg::Lit {
         text: c.to_string(),
@@ -362,6 +486,8 @@ struct Parser<'a> {
     expansions: usize,
     alias_next: bool,
     depth: usize,
+    line_num: usize,
+    line_pos: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -374,7 +500,72 @@ impl<'a> Parser<'a> {
             expansions: 0,
             alias_next: false,
             depth,
+            line_num: 1,
+            line_pos: 0,
         }
+    }
+
+    fn current_line(&mut self) -> usize {
+        if self.pos < self.line_pos {
+            self.line_num = 1;
+            self.line_pos = 0;
+        }
+        let end = self.pos.min(self.s.len());
+        for &c in &self.s[self.line_pos..end] {
+            if c == '\n' {
+                self.line_num += 1;
+            }
+        }
+        self.line_pos = end;
+        self.line_num
+    }
+
+    fn span_at(&self, char_pos: usize, len_chars: usize) -> Span {
+        let clamped = char_pos.min(self.s.len());
+        let mut offset = 0usize;
+        let mut line = 1usize;
+        let mut col = 1usize;
+        for &c in &self.s[..clamped] {
+            offset += c.len_utf8();
+            if c == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        let end = clamped.saturating_add(len_chars.max(1)).min(self.s.len());
+        let len: usize = self.s[clamped..end].iter().map(|c| c.len_utf8()).sum();
+        Span {
+            offset,
+            len: len.max(1),
+            line,
+            col,
+        }
+    }
+
+    fn err_at(
+        &self,
+        char_pos: usize,
+        len_chars: usize,
+        msg: impl Into<String>,
+        hint: Option<String>,
+    ) -> Error {
+        Error::ParseAt {
+            msg: msg.into(),
+            span: self.span_at(char_pos, len_chars),
+            hint,
+        }
+    }
+
+    fn parse_err(&self, msg: impl Into<String>) -> Error {
+        let tok_len = self.token_text().chars().count().max(1);
+        self.err_at(self.pos, tok_len, msg, None)
+    }
+
+    fn parse_err_hint(&self, msg: impl Into<String>, hint: impl Into<String>) -> Error {
+        let tok_len = self.token_text().chars().count().max(1);
+        self.err_at(self.pos, tok_len, msg, Some(hint.into()))
     }
 
     fn peek(&self) -> Option<char> {
@@ -409,7 +600,7 @@ impl<'a> Parser<'a> {
     fn enter(&mut self) -> Result<()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            return Err(Error::Parse("nesting is too deep".into()));
+            return Err(self.parse_err("nesting is too deep"));
         }
         Ok(())
     }
@@ -531,10 +722,10 @@ impl<'a> Parser<'a> {
         self.blank();
         match self.peek() {
             None => Err(Error::Incomplete),
-            Some(_) => Err(Error::Parse(format!(
-                "expected `{word}`, found `{}`",
-                self.token_text()
-            ))),
+            Some(_) => Err(self.parse_err_hint(
+                format!("expected `{word}`, found `{}`", self.token_text()),
+                format!("close the block with `{word}`"),
+            )),
         }
     }
 
@@ -557,12 +748,16 @@ impl<'a> Parser<'a> {
         };
         self.expansions += 1;
         if self.expansions > MAX_ALIAS_EXPANSIONS {
-            return Err(Error::Parse(format!("alias `{name}` expands too deeply")));
+            return Err(self.parse_err(format!("alias `{name}` expands too deeply")));
         }
         let old = name.chars().count();
         let new: Vec<char> = value.chars().collect();
         let added = new.len();
         self.s.splice(pos..pos + old, new);
+        if self.line_pos > pos {
+            self.line_num = 1;
+            self.line_pos = 0;
+        }
         for (_, end) in &mut self.active {
             if *end > pos {
                 *end = *end + added - old;
@@ -598,10 +793,15 @@ impl<'a> Parser<'a> {
             {
                 break;
             }
+            let line = self.current_line();
             let and_or = self.and_or()?;
             let background = self.eat_op(Op::Amp);
             let sep = background || self.eat_op(Op::Semi) || self.eat_op(Op::Newline);
-            items.push(Item { and_or, background });
+            items.push(Item {
+                and_or,
+                background,
+                line,
+            });
             if !sep {
                 break;
             }
@@ -632,7 +832,44 @@ impl<'a> Parser<'a> {
     }
 
     fn pipe(&mut self) -> Result<Pipe> {
-        let negated = self.eat_reserved("!");
+        let mut negated = self.eat_reserved("!");
+        let timed = self.eat_reserved("time");
+        let mut posix_time = false;
+        if timed {
+            if self.eat_reserved("-p") {
+                posix_time = true;
+            }
+            if self.eat_reserved("!") {
+                negated = !negated;
+            }
+            self.blank();
+            if self.peek().is_none()
+                || matches!(
+                    self.peek_op(),
+                    Some(
+                        Op::Semi
+                            | Op::Amp
+                            | Op::Newline
+                            | Op::AndIf
+                            | Op::OrIf
+                            | Op::RParen
+                            | Op::DSemi
+                            | Op::SemiAmp
+                            | Op::DSemiAmp
+                    )
+                )
+                || self
+                    .peek_plain()
+                    .is_some_and(|w| CLOSERS.contains(&w.as_str()))
+            {
+                return Ok(Pipe {
+                    negated,
+                    timed,
+                    posix_time,
+                    commands: Vec::new(),
+                });
+            }
+        }
         let mut commands = vec![self.command()?];
         loop {
             let err = if self.eat_op(Op::PipeErr) {
@@ -662,7 +899,12 @@ impl<'a> Parser<'a> {
             }
             commands.push(self.command()?);
         }
-        Ok(Pipe { negated, commands })
+        Ok(Pipe {
+            negated,
+            timed,
+            posix_time,
+            commands,
+        })
     }
 
     fn command(&mut self) -> Result<Command> {
@@ -690,11 +932,15 @@ impl<'a> Parser<'a> {
             return self.with_redirects(Compound::Subshell(body));
         }
         if let Some(op) = self.peek_op() {
-            return Err(Error::Parse(match op {
-                Op::Pipe | Op::PipeErr => "missing command before `|`".into(),
-                Op::Newline => "unexpected newline".into(),
-                _ => format!("unexpected `{}`", op.text()),
-            }));
+            let (msg, hint) = match op {
+                Op::Pipe | Op::PipeErr => (
+                    "missing command before `|`".to_owned(),
+                    Some("provide a command before `|` or remove the leading `|`".to_owned()),
+                ),
+                Op::Newline => ("unexpected newline".to_owned(), None),
+                _ => (format!("unexpected `{}`", op.text()), None),
+            };
+            return Err(self.err_at(self.pos, op.text().len(), msg, hint));
         }
         let word = self.peek_plain().unwrap_or_default();
         match word.as_str() {
@@ -722,7 +968,11 @@ impl<'a> Parser<'a> {
             }
             "for" => {
                 self.pos += 3;
-                self.for_rest()
+                self.for_rest(false)
+            }
+            "select" => {
+                self.pos += 6;
+                self.for_rest(true)
             }
             "case" => {
                 self.pos += 4;
@@ -733,13 +983,16 @@ impl<'a> Parser<'a> {
                 self.blank();
                 let name = self
                     .peek_plain()
-                    .ok_or_else(|| Error::Parse("expected a function name".into()))?;
+                    .ok_or_else(|| self.parse_err("expected a function name"))?;
                 self.pos += name.chars().count();
                 self.blank();
                 if self.eat("(") {
                     self.blank();
                     if !self.eat(")") {
-                        return Err(Error::Parse("expected `)`".into()));
+                        return Err(self.parse_err_hint(
+                            "expected `)`",
+                            "close the empty parameter list with `)`",
+                        ));
                     }
                 }
                 self.function_body(name)
@@ -748,7 +1001,14 @@ impl<'a> Parser<'a> {
                 self.pos += 2;
                 self.cond_rest()
             }
-            w if CLOSERS.contains(&w) => Err(Error::Parse(format!("unexpected `{w}`"))),
+            w if CLOSERS.contains(&w) => Err(self.err_at(
+                self.pos,
+                w.chars().count(),
+                format!("unexpected `{w}`"),
+                Some(format!(
+                    "`{w}` closes a compound command that was never opened"
+                )),
+            )),
             _ => self.simple(),
         }
     }
@@ -761,10 +1021,10 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Ok(())
             }
-            Some(_) => Err(Error::Parse(format!(
-                "expected `)`, found `{}`",
-                self.token_text()
-            ))),
+            Some(_) => Err(self.parse_err_hint(
+                format!("expected `)`, found `{}`", self.token_text()),
+                "add a closing `)`",
+            )),
         }
     }
 
@@ -788,9 +1048,10 @@ impl<'a> Parser<'a> {
         }
         let body = self.command()?;
         if !matches!(body, Command::Compound(..)) {
-            return Err(Error::Parse(format!(
-                "function `{name}`: the body must be a compound command"
-            )));
+            return Err(self.parse_err_hint(
+                format!("function `{name}`: the body must be a compound command"),
+                "wrap the function body in `{ ...; }`",
+            ));
         }
         Ok(Command::Function(name, std::sync::Arc::new(body)))
     }
@@ -818,14 +1079,20 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn for_rest(&mut self) -> Result<Command> {
+    fn for_rest(&mut self, select: bool) -> Result<Command> {
         self.blank();
-        if self.starts_with("((") {
+        if !select && self.starts_with("((") {
             self.pos += 2;
+            let start = self.pos;
             let text = self.arith_raw()?;
             let parts: Vec<&str> = text.split(';').collect();
             let [init, cond, step] = parts.as_slice() else {
-                return Err(Error::Parse("expected `for ((init; cond; step))`".into()));
+                return Err(self.err_at(
+                    start,
+                    text.chars().count(),
+                    "expected `for ((init; cond; step))`",
+                    Some("separate init, condition, and step with two `;` characters".to_owned()),
+                ));
             };
             let init = expansion_text(init, self.aliases, self.depth)?;
             let cond = expansion_text(cond, self.aliases, self.depth)?;
@@ -847,7 +1114,7 @@ impl<'a> Parser<'a> {
             return Err(if self.peek().is_none() {
                 Error::Incomplete
             } else {
-                Error::Parse(format!("`{var}`: not a valid loop variable"))
+                self.parse_err(format!("`{var}`: not a valid loop variable"))
             });
         }
         self.pos += var.len();
@@ -871,7 +1138,12 @@ impl<'a> Parser<'a> {
         self.expect_reserved("do")?;
         let body = self.list()?;
         self.expect_reserved("done")?;
-        self.with_redirects(Compound::For { var, items, body })
+        self.with_redirects(Compound::For {
+            var,
+            items,
+            body,
+            select,
+        })
     }
 
     fn case_rest(&mut self) -> Result<Command> {
@@ -899,7 +1171,7 @@ impl<'a> Parser<'a> {
                 match self.peek() {
                     None => return Err(Error::Incomplete),
                     Some(c) if is_meta(c) => {
-                        return Err(Error::Parse(format!("unexpected `{c}` in a case pattern")));
+                        return Err(self.parse_err(format!("unexpected `{c}` in a case pattern")));
                     }
                     Some(_) => patterns.push(self.word()?),
                 }
@@ -913,7 +1185,7 @@ impl<'a> Parser<'a> {
                 return Err(if self.peek().is_none() {
                     Error::Incomplete
                 } else {
-                    Error::Parse("expected `)` after a case pattern".into())
+                    self.parse_err("expected `)` after a case pattern")
                 });
             }
             let body = self.list()?;
@@ -928,10 +1200,10 @@ impl<'a> Parser<'a> {
             } else if self.peek().is_none() {
                 return Err(Error::Incomplete);
             } else {
-                return Err(Error::Parse(format!(
-                    "expected `;;`, found `{}`",
-                    self.token_text()
-                )));
+                return Err(self.parse_err_hint(
+                    format!("expected `;;`, found `{}`", self.token_text()),
+                    "terminate the case branch with `;;` before starting the next pattern",
+                ));
             };
             arms.push(CaseArm {
                 patterns,
@@ -953,6 +1225,13 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 continue;
             }
+            if words.last().and_then(crate::ast::Word::plain) == Some("=~") {
+                if self.starts_with("]]") {
+                    break;
+                }
+                words.push(self.cond_regex_word()?);
+                continue;
+            }
             if let Some(op) = ["&&", "||", "(", ")", "<", ">"]
                 .into_iter()
                 .find(|op| self.starts_with(op))
@@ -962,7 +1241,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if c == ';' || c == '&' || c == '|' {
-                return Err(Error::Parse(format!("unexpected `{c}` in `[[`")));
+                return Err(self.parse_err(format!("unexpected `{c}` in `[[`")));
             }
             let w = self.word()?;
             if w.plain() == Some("]]") {
@@ -971,9 +1250,65 @@ impl<'a> Parser<'a> {
             words.push(w);
         }
         if words.is_empty() {
-            return Err(Error::Parse("`[[ ]]` needs an expression".into()));
+            return Err(self.parse_err("`[[ ]]` needs an expression"));
         }
         self.with_redirects(Compound::Cond(words))
+    }
+
+    /// Parses the right-hand regex word of `=~` inside `[[ ... ]]`, keeping
+    /// grouping parentheses `(...)` and alternation `|` as part of the pattern.
+    fn cond_regex_word(&mut self) -> Result<crate::ast::Word> {
+        let mut segs = Vec::new();
+        let mut paren_depth = 0usize;
+        let mut in_bracket = false;
+        while let Some(c) = self.peek() {
+            if !in_bracket
+                && paren_depth == 0
+                && (c.is_ascii_whitespace()
+                    || self.starts_with("]]")
+                    || self.starts_with("&&")
+                    || self.starts_with("||")
+                    || c == ')'
+                    || c == ';')
+            {
+                break;
+            }
+            self.pos += 1;
+            match c {
+                '\\' => match self.bump() {
+                    Some(n) => {
+                        push_lit(&mut segs, '\\', false);
+                        push_lit(&mut segs, n, false);
+                    }
+                    None => return Err(Error::Incomplete),
+                },
+                '\'' if !in_bracket => self.single(&mut segs)?,
+                '"' if !in_bracket => self.double(&mut segs)?,
+                '$' if !in_bracket => self.dollar(&mut segs, false)?,
+                '`' if !in_bracket => self.backtick(&mut segs, false)?,
+                '[' => {
+                    in_bracket = true;
+                    push_lit(&mut segs, '[', false);
+                }
+                ']' if in_bracket => {
+                    in_bracket = false;
+                    push_lit(&mut segs, ']', false);
+                }
+                '(' if !in_bracket => {
+                    paren_depth += 1;
+                    push_lit(&mut segs, '(', false);
+                }
+                ')' if !in_bracket && paren_depth > 0 => {
+                    paren_depth -= 1;
+                    push_lit(&mut segs, ')', false);
+                }
+                _ => push_lit(&mut segs, c, false),
+            }
+        }
+        Ok(crate::ast::Word {
+            segs,
+            quoted_string: false,
+        })
     }
 
     /// Reads up to the `))` that closes `((`, then parses it.
@@ -996,13 +1331,137 @@ impl<'a> Parser<'a> {
                     if self.bump() == Some(')') {
                         return Ok(out);
                     }
-                    return Err(Error::Parse("expected `))`".into()));
+                    return Err(self
+                        .parse_err_hint("expected `))`", "close arithmetic expression with `))`"));
                 }
                 Some(')') => {
                     depth -= 1;
                     out.push(')');
                 }
                 Some(c) => out.push(c),
+            }
+        }
+    }
+
+    /// Parses a compound array literal `NAME=(a b [k]=v)` or `NAME+=(...)`
+    /// starting at `self.pos`, returning `Ok(None)` if not at one.
+    fn try_array_assign(&mut self) -> Result<Option<Assign>> {
+        let save = self.pos;
+        let mut name = String::new();
+        while let Some(c) = self.peek() {
+            if c == '_' || c.is_ascii_alphanumeric() {
+                name.push(c);
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if !is_var_name(&name) {
+            self.pos = save;
+            return Ok(None);
+        }
+        let append = if self.starts_with("+=(") {
+            self.pos += 3;
+            true
+        } else if self.starts_with("=(") {
+            self.pos += 2;
+            false
+        } else {
+            self.pos = save;
+            return Ok(None);
+        };
+        let items = self.array_items()?;
+        Ok(Some(Assign {
+            name,
+            append,
+            value: crate::ast::Word::default(),
+            index: None,
+            array: Some(items),
+        }))
+    }
+
+    /// Parses an indexed/associative element assignment `NAME[idx]=val` or
+    /// `NAME[idx]+=val` starting at `self.pos`, returning `Ok(None)` if not at one.
+    fn try_indexed_assign(&mut self) -> Result<Option<Assign>> {
+        let save = self.pos;
+        let mut name = String::new();
+        while let Some(c) = self.peek() {
+            if c == '_' || c.is_ascii_alphanumeric() {
+                name.push(c);
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if !is_var_name(&name) || self.peek() != Some('[') {
+            self.pos = save;
+            return Ok(None);
+        }
+        let Ok(index) = self.parse_subscript() else {
+            self.pos = save;
+            return Ok(None);
+        };
+        let append = if self.starts_with("+=") {
+            self.pos += 2;
+            true
+        } else if self.eat("=") {
+            false
+        } else {
+            self.pos = save;
+            return Ok(None);
+        };
+        let value = match self.peek() {
+            None => crate::ast::Word::default(),
+            Some(c) if is_meta(c) => crate::ast::Word::default(),
+            Some(_) => self.word()?,
+        };
+        Ok(Some(Assign {
+            name,
+            append,
+            value,
+            index: Some(index),
+            array: None,
+        }))
+    }
+
+    fn array_items(&mut self) -> Result<Vec<ArrayItem>> {
+        let mut items = Vec::new();
+        loop {
+            self.newlines();
+            self.blank();
+            match self.peek() {
+                None => return Err(Error::Incomplete),
+                Some(')') => {
+                    self.pos += 1;
+                    return Ok(items);
+                }
+                Some('[') => {
+                    let save = self.pos;
+                    if let Ok(key) = self.parse_subscript()
+                        && self.eat("=")
+                    {
+                        let value = match self.peek() {
+                            None => return Err(Error::Incomplete),
+                            Some(c) if is_meta(c) => crate::ast::Word::default(),
+                            Some(_) => self.word()?,
+                        };
+                        items.push(ArrayItem {
+                            key: Some(key),
+                            value,
+                        });
+                        continue;
+                    }
+                    self.pos = save;
+                    let value = self.word()?;
+                    items.push(ArrayItem { key: None, value });
+                }
+                Some(c) if is_meta(c) => {
+                    return Err(self.parse_err(format!("unexpected `{c}` in array literal")));
+                }
+                Some(_) => {
+                    let value = self.word()?;
+                    items.push(ArrayItem { key: None, value });
+                }
             }
         }
     }
@@ -1040,29 +1499,52 @@ impl<'a> Parser<'a> {
             }
             if c == '(' && s.words.len() == 1 && s.assigns.is_empty() && s.redirects.is_empty() {
                 let Some(name) = s.words.first().and_then(|w| w.plain()).map(str::to_owned) else {
-                    return Err(Error::Parse("unexpected `(`".into()));
+                    return Err(self.parse_err("unexpected `(`"));
                 };
                 self.pos += 1;
                 self.blank();
                 if !self.eat(")") {
-                    return Err(Error::Parse(format!("expected `)` after `{name}(`")));
+                    return Err(self.parse_err(format!("expected `)` after `{name}(`")));
                 }
                 return self.function_body(name);
             }
             if is_meta(c) {
                 break;
             }
-            let w = self.word()?;
             if s.words.is_empty() {
-                if let Some(a) = assignment(&w) {
+                if let Some(a) = self.try_array_assign()? {
                     s.assigns.push(a);
                     continue;
                 }
+                if let Some(a) = self.try_indexed_assign()? {
+                    s.assigns.push(a);
+                    continue;
+                }
+            } else if s
+                .words
+                .first()
+                .and_then(crate::ast::Word::plain)
+                .is_some_and(|cmd| DECL_BUILTINS.contains(&cmd))
+                && let Some(a) = self.try_array_assign()?
+            {
+                s.decl_arrays.push((s.words.len(), a));
+                continue;
+            }
+            let w = self.word()?;
+            if s.words.is_empty()
+                && let Some(a) = assignment(&w)
+            {
+                s.assigns.push(a);
+                continue;
             }
             s.words.push(w);
         }
-        if s.words.is_empty() && s.assigns.is_empty() && s.redirects.is_empty() {
-            return Err(Error::Parse(format!("unexpected `{}`", self.token_text())));
+        if s.words.is_empty()
+            && s.assigns.is_empty()
+            && s.redirects.is_empty()
+            && s.decl_arrays.is_empty()
+        {
+            return Err(self.parse_err(format!("unexpected `{}`", self.token_text())));
         }
         Ok(Command::Simple(s))
     }
@@ -1084,11 +1566,14 @@ impl<'a> Parser<'a> {
         let fd = if digits.is_empty() {
             None
         } else {
-            Some(
-                digits
-                    .parse::<u32>()
-                    .map_err(|_| Error::Parse(format!("bad file descriptor `{digits}`")))?,
-            )
+            Some(digits.parse::<u32>().map_err(|_| {
+                self.err_at(
+                    start,
+                    digits.len(),
+                    format!("bad file descriptor `{digits}`"),
+                    None,
+                )
+            })?)
         };
         let ops = [
             "&>>", "&>", "<<<", "<<-", "<<", "<&", "<>", "<", ">>", ">|", ">&", ">",
@@ -1103,13 +1588,31 @@ impl<'a> Parser<'a> {
         }
         self.pos += op.len();
         self.blank();
-        match self.peek() {
-            Some(c) if !is_meta(c) => {}
-            _ => {
-                return Err(Error::Parse(format!("expected a file name after `{op}`")));
-            }
-        }
-        let target = self.word()?;
+        let target =
+            if !matches!(op, "<<" | "<<-") && (self.starts_with("<(") || self.starts_with(">(")) {
+                let out = self.peek() == Some('>');
+                self.pos += 2;
+                let body = self.list()?;
+                self.close_paren()?;
+                crate::ast::Word {
+                    segs: vec![if out {
+                        Seg::ProcOut(body)
+                    } else {
+                        Seg::ProcIn(body)
+                    }],
+                    quoted_string: false,
+                }
+            } else {
+                match self.peek() {
+                    Some(c) if !is_meta(c) => self.word()?,
+                    _ => {
+                        return Err(self.parse_err_hint(
+                            format!("expected a file name after `{op}`"),
+                            format!("provide a path or file descriptor after `{op}`"),
+                        ));
+                    }
+                }
+            };
         let op = match op {
             "<" => RedirOp::In(target),
             ">" => RedirOp::Out {
@@ -1149,7 +1652,7 @@ impl<'a> Parser<'a> {
                     text.push('$');
                     text.push_str(&param.name);
                 }
-                _ => return Err(Error::Parse("bad here-document delimiter".into())),
+                _ => return Err(self.parse_err("bad here-document delimiter")),
             }
         }
         let quoted = delim.is_quoted();
@@ -1204,7 +1707,9 @@ impl<'a> Parser<'a> {
             body.push('\n');
             j = line_end + 1;
         };
+        let drained_newlines = self.s[start..end].iter().filter(|&&c| c == '\n').count();
         self.s.drain(start..end);
+        self.line_num += drained_newlines;
         if quoted {
             return Ok(crate::ast::Word::lit(&body, true));
         }
@@ -1274,7 +1779,7 @@ impl<'a> Parser<'a> {
             }
         }
         if segs.is_empty() {
-            return Err(Error::Parse(format!("unexpected `{}`", self.token_text())));
+            return Err(self.parse_err(format!("unexpected `{}`", self.token_text())));
         }
         Ok(crate::ast::Word {
             segs,
@@ -1393,6 +1898,8 @@ impl<'a> Parser<'a> {
                     param: Param {
                         name,
                         op: ParamOp::Plain,
+                        subscript: None,
+                        keys: false,
                     },
                     quoted,
                 });
@@ -1403,6 +1910,8 @@ impl<'a> Parser<'a> {
                     param: Param {
                         name: c.to_string(),
                         op: ParamOp::Plain,
+                        subscript: None,
+                        keys: false,
                     },
                     quoted,
                 });
@@ -1449,6 +1958,48 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Parses `[subscript]` leaving the cursor right after `]`.
+    fn parse_subscript(&mut self) -> Result<crate::ast::Word> {
+        if !self.eat("[") {
+            return Err(self.parse_err("expected `[`"));
+        }
+        let mut segs = Vec::new();
+        let mut depth = 0usize;
+        loop {
+            let Some(c) = self.peek() else {
+                return Err(Error::Incomplete);
+            };
+            if c == ']' && depth == 0 {
+                self.pos += 1;
+                break;
+            }
+            self.pos += 1;
+            match c {
+                '\\' => match self.bump() {
+                    Some(n) => push_lit(&mut segs, n, true),
+                    None => return Err(Error::Incomplete),
+                },
+                '\'' => self.single(&mut segs)?,
+                '"' => self.double(&mut segs)?,
+                '$' => self.dollar(&mut segs, false)?,
+                '`' => self.backtick(&mut segs, false)?,
+                '[' => {
+                    depth += 1;
+                    push_lit(&mut segs, c, false);
+                }
+                ']' => {
+                    depth -= 1;
+                    push_lit(&mut segs, c, false);
+                }
+                _ => push_lit(&mut segs, c, false),
+            }
+        }
+        Ok(crate::ast::Word {
+            segs,
+            quoted_string: false,
+        })
+    }
+
     fn brace_param(&mut self, quoted: bool) -> Result<Param> {
         self.enter()?;
         let res = self.brace_param_inner(quoted);
@@ -1462,11 +2013,12 @@ impl<'a> Parser<'a> {
             if p.peek().is_none() {
                 Error::Incomplete
             } else {
-                Error::Parse("bad substitution".into())
+                p.parse_err("bad substitution")
             }
         };
-        let length = self.peek() == Some('#') && self.peek_at(1) != Some('}');
-        if length {
+        let keys = self.peek() == Some('!') && self.peek_at(1) != Some('}');
+        let length = !keys && self.peek() == Some('#') && self.peek_at(1) != Some('}');
+        if keys || length {
             self.pos += 1;
         }
         let mut name = String::new();
@@ -1480,23 +2032,46 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                 }
             }
-            Some(c) if c.is_ascii_digit() => {
+            Some(c) if !keys && c.is_ascii_digit() => {
                 while let Some(c) = self.peek().filter(char::is_ascii_digit) {
                     name.push(c);
                     self.pos += 1;
                 }
             }
-            Some(c) if "?$#@*!-".contains(c) => {
+            Some(c) if !keys && "?$#@*!-".contains(c) => {
                 name.push(c);
                 self.pos += 1;
             }
             _ => return Err(bad(self)),
+        }
+        let subscript = if self.peek() == Some('[') && is_var_name(&name) {
+            Some(Box::new(self.parse_subscript()?))
+        } else {
+            None
+        };
+        if keys {
+            let valid_key_sub = subscript
+                .as_deref()
+                .and_then(crate::ast::Word::plain)
+                .is_some_and(|s| s == "@" || s == "*");
+            return if valid_key_sub && self.eat("}") {
+                Ok(Param {
+                    name,
+                    op: ParamOp::Plain,
+                    subscript,
+                    keys: true,
+                })
+            } else {
+                Err(bad(self))
+            };
         }
         if length {
             return if self.eat("}") {
                 Ok(Param {
                     name,
                     op: ParamOp::Length,
+                    subscript,
+                    keys: false,
                 })
             } else {
                 Err(bad(self))
@@ -1507,6 +2082,8 @@ impl<'a> Parser<'a> {
                 return Ok(Param {
                     name,
                     op: ParamOp::Plain,
+                    subscript,
+                    keys: false,
                 });
             }
             Some(':') => {
@@ -1567,10 +2144,15 @@ impl<'a> Parser<'a> {
             Some('^') => ParamOp::Upper { all: self.eat("^") },
             Some(',') => ParamOp::Lower { all: self.eat(",") },
             None => return Err(Error::Incomplete),
-            Some(_) => return Err(Error::Parse("bad substitution".into())),
+            Some(_) => return Err(self.parse_err("bad substitution")),
         };
         if self.eat("}") {
-            Ok(Param { name, op })
+            Ok(Param {
+                name,
+                op,
+                subscript,
+                keys: false,
+            })
         } else {
             Err(bad(self))
         }
@@ -1653,6 +2235,8 @@ fn assignment(w: &crate::ast::Word) -> Option<Assign> {
             segs,
             quoted_string: false,
         },
+        index: None,
+        array: None,
     })
 }
 
@@ -1815,6 +2399,7 @@ mod tests {
             "a &&",
             "if true; then echo",
             "for i in 1 2; do",
+            "select x in a b; do",
             "while true",
             "case x in",
             "f() {",
@@ -1825,6 +2410,7 @@ mod tests {
             "(echo",
             "echo ${A",
             "[[ -n x",
+            "a=(1 2",
         ] {
             assert!(matches!(program(s), Err(Error::Incomplete)), "{s}");
             assert!(
@@ -1854,7 +2440,9 @@ mod tests {
             "done",
             "a )",
         ] {
-            assert!(matches!(program(bad), Err(Error::Parse(_))), "{bad}");
+            let err = program(bad).err();
+            assert!(err.as_ref().is_some_and(Error::is_parse), "{bad}");
+            assert!(err.as_ref().and_then(Error::span).is_some(), "{bad}");
         }
     }
 
@@ -1865,6 +2453,7 @@ mod tests {
             "a && b",
             "a || b",
             "! a",
+            "time echo hi",
             "if a; then b; fi",
             "echo $(rm x)",
             "echo `rm x`",
@@ -1876,6 +2465,7 @@ mod tests {
             "{ a; }",
             "diff <(a) b",
             "cat <<EOF\nx\nEOF",
+            "arr=(a b c)",
         ] {
             assert!(
                 matches!(parse(s, &no_aliases()), Err(Error::Parse(_))),
@@ -1957,6 +2547,7 @@ mod tests {
             "if a; then b; elif c; then d; else e; fi",
             "for i in 1 2 3; do echo $i; done",
             "for i; do echo; done",
+            "select x in a b c; do echo $x; break; done",
             "for ((i=0; i<3; i++)); do echo; done",
             "while a; do b; done",
             "until a; do b; done",
@@ -1969,6 +2560,10 @@ mod tests {
             "function g { echo; }",
             "function h() ( echo )",
             "if a\nthen\n  b\nfi",
+            "time echo hi | cat",
+            "time -p sleep 0",
+            "read x < <(echo hi)",
+            "echo hi > >(cat)",
         ];
         for c in cases {
             let list = program(c).map_err(|e| format!("{c}: {e}"))?;
@@ -2030,12 +2625,12 @@ mod tests {
     #[test]
     fn parses_parameter_operators() -> TestResult {
         let list = program(
-            "echo ${a:-x} ${a=y} ${a:+z} ${a:?e} ${#a} ${a#p} ${a##p} ${a%p} ${a%%p} ${a/x/y} ${a//x} ${a:1:2} ${a^^} ${a,} $1 ${10} $@ $# $*",
+            "echo ${a:-x} ${a=y} ${a:+z} ${a:?e} ${#a} ${a#p} ${a##p} ${a%p} ${a%%p} ${a/x/y} ${a//x} ${a:1:2} ${a^^} ${a,} $1 ${10} $@ $# $* ${arr[0]} ${arr[@]} ${#arr[@]} ${!arr[@]}",
         )?;
         let Some(Command::Simple(s)) = first_cmd(&list) else {
             return Err("not simple".into());
         };
-        assert_eq!(s.words.len(), 20);
+        assert_eq!(s.words.len(), 24);
         assert!(program("echo ${!x}").is_err());
         Ok(())
     }
@@ -2066,6 +2661,8 @@ mod tests {
         assert_eq!(s.assigns.len(), 3);
         assert!(s.assigns.get(1).is_some_and(|a| a.append));
         assert_eq!(s.words.len(), 2);
+        let list = program("arr=(a b [3]=c); arr+=(d); arr[0]=z; declare -A m=([k]=v)")?;
+        assert_eq!(list.0.len(), 4);
         Ok(())
     }
 

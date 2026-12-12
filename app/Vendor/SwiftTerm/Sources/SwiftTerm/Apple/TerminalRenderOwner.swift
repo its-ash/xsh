@@ -461,6 +461,80 @@ final class TerminalRenderOwner: Sendable {
         }
     }
 
+    // xsh vendor patch: extract output text of the most recent OSC 133 command block
+    func lastCommandOutput() -> String? {
+        guard let terminal = currentSession()?.terminal else { return nil }
+        return terminal.terminalLock.withLock {
+            guard !terminal.isCurrentBufferAlternate else { return nil }
+            let buffer = terminal.buffer
+            let count = buffer.lines.count
+            guard count > 0 else { return nil }
+
+            let cursorAbsRow = min(max(0, buffer.yBase + buffer.y), count - 1)
+            var promptRows: [Int] = []
+            for row in stride(from: count - 1, through: 0, by: -1) {
+                if buffer.semanticRowOpensPrompt(row) {
+                    promptRows.append(row)
+                    if promptRows.count >= 2 { break }
+                }
+            }
+            guard let lastPrompt = promptRows.first else { return nil }
+
+            func rowHasOutputCells(_ row: Int) -> Bool {
+                let line = buffer.lines[row]
+                let limit = min(terminal.cols, line.count)
+                for col in 0..<limit {
+                    if line.packedView(at: col).semanticContent == .output {
+                        return true
+                    }
+                }
+                return false
+            }
+
+            let blockStart: Int
+            let blockEnd: Int
+            // Check if output exists after the last prompt (e.g. command currently running or finished without a new prompt).
+            if lastPrompt + 1 <= cursorAbsRow,
+               ((lastPrompt + 1)...cursorAbsRow).contains(where: rowHasOutputCells) {
+                blockStart = lastPrompt + 1
+                blockEnd = cursorAbsRow + 1
+            } else if promptRows.count >= 2 {
+                blockStart = promptRows[1] + 1
+                blockEnd = lastPrompt
+            } else {
+                return nil
+            }
+            guard blockStart < blockEnd else { return nil }
+
+            var start = blockStart
+            // Prefer starting at the first row explicitly tagged `.output` if present.
+            if let firstOutput = (blockStart..<blockEnd).first(where: rowHasOutputCells) {
+                start = firstOutput
+            } else {
+                // Skip prompt continuation rows if shell only sent OSC 133 A/D without C.
+                while start < blockEnd && buffer.semanticRowKind(at: start) != nil {
+                    start += 1
+                }
+            }
+            guard start < blockEnd else { return nil }
+
+            var linesOut: [String] = []
+            for row in start..<blockEnd {
+                if buffer.semanticRowKind(at: row) != nil { continue }
+                let text = terminal.displayText(buffer: buffer, line: row, columns: terminal.cols)
+                if buffer.lines[row].isWrapped, !linesOut.isEmpty {
+                    linesOut[linesOut.count - 1] += text
+                } else {
+                    linesOut.append(text)
+                }
+            }
+            while linesOut.last?.isEmpty == true { linesOut.removeLast() }
+            while linesOut.first?.isEmpty == true { linesOut.removeFirst() }
+            let joined = linesOut.joined(separator: "\n")
+            return joined.isEmpty ? nil : joined
+        }
+    }
+
     func ansi256PaletteStrategy() -> Ansi256PaletteStrategy {
         guard let terminal = currentSession()?.terminal else { return .base16Lab }
         return terminal.terminalLock.withLock {

@@ -26,7 +26,7 @@ mod state;
 mod test;
 
 pub use builtins::{BUILTINS, KEYWORDS, is_builtin};
-pub use error::{Error, Result};
+pub use error::{Error, Result, Span};
 pub use jobs::{JobInfo, JobState};
 pub use shell::{Flow, LastRun, Shell};
-pub use state::{ForegroundHandle, Options, SET_OPTIONS, SHOPT_OPTIONS, ShellState};
+pub use state::{ArrayKind, ForegroundHandle, Options, SET_OPTIONS, SHOPT_OPTIONS, ShellState};

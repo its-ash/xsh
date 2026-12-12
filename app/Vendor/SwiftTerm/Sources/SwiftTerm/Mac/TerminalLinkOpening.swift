@@ -136,13 +136,40 @@ extension TerminalView {
         isExplicit: Bool,
         presentAlert: @escaping TerminalLinkOpening.Presentation = TerminalLinkOpening.present
     ) {
-        let target = Self.defaultLinkTarget(link, isExplicit: isExplicit)
+        // xsh vendor patch: resolve relative implicit file links against pane CWD and preserve :line[:col]
+        var resolvedLink = link
+        var mergedParams = params
+        if !isExplicit,
+           !UntrustedTerminalLink.containsUnsafeCharacters(link),
+           URL(string: link)?.scheme == nil {
+            var rawPath = link
+            if let locRange = link.range(of: #":([0-9]+)(?::([0-9]+))?$"#, options: .regularExpression) {
+                let loc = String(link[locRange]).dropFirst()
+                let nums = loc.split(separator: ":").map(String.init)
+                if let first = nums.first { mergedParams["line"] = first }
+                if nums.count >= 2 { mergedParams["col"] = nums[1] }
+                rawPath = String(link[..<locRange.lowerBound])
+            }
+            let expanded = (rawPath as NSString).expandingTildeInPath
+            let candidate: String
+            if expanded.hasPrefix("/") {
+                candidate = expanded
+            } else if let base = linkBaseDirectoryProvider?(), !base.isEmpty {
+                candidate = URL(fileURLWithPath: base).appendingPathComponent(expanded).standardizedFileURL.path
+            } else {
+                candidate = expanded
+            }
+            if FileManager.default.fileExists(atPath: candidate) {
+                resolvedLink = URL(fileURLWithPath: candidate).absoluteString
+            }
+        }
+        let target = Self.defaultLinkTarget(resolvedLink, isExplicit: isExplicit)
         TerminalLinkOpening.request(target, window: window, presentAlert: presentAlert) { [weak self] url in
             guard let self, !isExplicit || enableOsc8Hyperlinks else { return }
             let previous = approvedLinkForDelegate
             approvedLinkForDelegate = url
             defer { approvedLinkForDelegate = previous }
-            terminalDelegate?.requestOpenLink(source: self, link: url.absoluteString, params: params)
+            terminalDelegate?.requestOpenLink(source: self, link: url.absoluteString, params: mergedParams)
         }
     }
 

@@ -487,3 +487,177 @@ fn install_dir_rejects_symlinks() -> TestResult {
     assert!(store.install_dir(&src).is_err());
     Ok(())
 }
+
+#[test]
+fn active_state_preserves_and_restores_user_env_and_aliases() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = BundleStore::new(tmp.path().join("bundles"));
+    let text = r#"
+[package]
+name = "proj"
+version = "0.1.0"
+
+[bundle]
+detect = ["marker.txt"]
+
+[env]
+APP_MODE = "bundle-mode"
+NEW_VAR = "from-bundle"
+
+[aliases]
+gs = "git status --short"
+nb = "new-bundle-alias"
+"#;
+    let manifest = Manifest::parse(Path::new("bundle.toml"), text)?;
+    let installed = store.install(&Download {
+        manifest,
+        files: vec![("bundle.toml".into(), text.as_bytes().to_vec())],
+    })?;
+    let inside = tmp.path().join("inside");
+    std::fs::create_dir_all(&inside)?;
+    std::fs::write(inside.join("marker.txt"), "")?;
+
+    let mut state = ShellState::new(tmp.path().to_path_buf(), Vec::new());
+    state.set_env("APP_MODE", "user-mode");
+    state.set_alias("gs", "git status");
+
+    let mut active = rushy_bundles::ActiveState::new();
+    active.transition(
+        std::slice::from_ref(&installed),
+        &inside,
+        std::ffi::OsStr::new(""),
+        &[],
+        &mut state,
+    );
+    assert_eq!(state.var("APP_MODE"), Some("bundle-mode"));
+    assert_eq!(state.var("NEW_VAR"), Some("from-bundle"));
+    assert_eq!(
+        state.aliases().get("gs").map(String::as_str),
+        Some("git status --short")
+    );
+    assert_eq!(
+        state.aliases().get("nb").map(String::as_str),
+        Some("new-bundle-alias")
+    );
+    assert_eq!(
+        active.prev_env.get("APP_MODE"),
+        Some(&Some("user-mode".to_owned()))
+    );
+    assert_eq!(active.prev_env.get("NEW_VAR"), Some(&None));
+    assert_eq!(
+        active.prev_aliases.get("gs"),
+        Some(&Some("git status".to_owned()))
+    );
+
+    // User overrides `nb` while the bundle stays active; re-evaluating inside
+    // must not clobber the user's override.
+    state.set_alias("nb", "user-override");
+    active.transition(
+        std::slice::from_ref(&installed),
+        &inside,
+        std::ffi::OsStr::new(""),
+        &[],
+        &mut state,
+    );
+    assert_eq!(
+        state.aliases().get("nb").map(String::as_str),
+        Some("user-override")
+    );
+
+    // Leaving the directory restores pre-existing user values, unsets
+    // bundle-only vars, and keeps user overrides intact.
+    active.transition(
+        std::slice::from_ref(&installed),
+        tmp.path(),
+        std::ffi::OsStr::new(""),
+        &[],
+        &mut state,
+    );
+    assert_eq!(state.var("APP_MODE"), Some("user-mode"));
+    assert_eq!(state.var("NEW_VAR"), None);
+    assert_eq!(
+        state.aliases().get("gs").map(String::as_str),
+        Some("git status")
+    );
+    assert_eq!(
+        state.aliases().get("nb").map(String::as_str),
+        Some("user-override")
+    );
+    assert!(active.prev_env.is_empty());
+    assert!(active.prev_aliases.is_empty());
+    Ok(())
+}
+
+#[test]
+fn detect_fast_paths_handle_literals_and_ancestors() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("workspace");
+    let deep = root.join("a/b/c");
+    std::fs::create_dir_all(root.join(".git"))?;
+    std::fs::create_dir_all(&deep)?;
+    std::fs::write(deep.join("package.json"), "{}")?;
+
+    assert!(rushy_bundles::detect("package.json", &deep));
+    assert!(!rushy_bundles::detect("pyproject.toml", &deep));
+    assert!(rushy_bundles::detect("**/.git", &deep));
+    assert!(!rushy_bundles::detect("**/.hg", &deep));
+    assert!(!rushy_bundles::detect(".", &deep));
+    assert!(!rushy_bundles::detect("..", &deep));
+    Ok(())
+}
+
+#[tokio::test]
+async fn registry_rejects_future_index_version_and_supports_ttl_and_unwritable_cache() -> TestResult
+{
+    let tmp = tempfile::tempdir()?;
+    let bad_path = tmp.path().join("future.json");
+    std::fs::write(&bad_path, r#"{"version":99,"bundles":[]}"#)?;
+    let bad_client = RegistryClient::new(&file_url(&bad_path)?, &[], tmp.path().join("c1.json"))?;
+    assert!(matches!(
+        bad_client.index().await,
+        Err(rushy_bundles::Error::Invalid { .. })
+    ));
+
+    // Unwritable cache location (path whose parent is a regular file) must not
+    // cause `index()` to fail when the index itself was fetched successfully.
+    let blocker = tmp.path().join("not-a-dir");
+    std::fs::write(&blocker, "x")?;
+    let ok_path = tmp.path().join("ok.json");
+    std::fs::write(&ok_path, r#"{"version":1,"bundles":[]}"#)?;
+    let ro_client = RegistryClient::new(&file_url(&ok_path)?, &[], blocker.join("cache.json"))?;
+    let (idx, src) = ro_client.index().await?;
+    assert_eq!(src, IndexSource::Network);
+    assert_eq!(idx.version, 1);
+
+    // Within TTL a second call reuses cache; force_refresh bypasses TTL.
+    let cache = tmp.path().join("ttl-cache.json");
+    let ttl_client = RegistryClient::new(&file_url(&ok_path)?, &[], &cache)?;
+    let (_, first_src) = ttl_client.index().await?;
+    assert_eq!(first_src, IndexSource::Network);
+    let (_, second_src) = ttl_client.index().await?;
+    assert_eq!(second_src, IndexSource::Cache);
+    let (_, forced_src) = ttl_client.index_with_refresh(true).await?;
+    assert_eq!(forced_src, IndexSource::Network);
+    Ok(())
+}
+
+#[test]
+fn atomic_install_replaces_existing_bundle_cleanly() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let store = BundleStore::new(tmp.path().join("bundles"));
+    let v1 = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+    let v2 = "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n";
+    store.install(&Download {
+        manifest: Manifest::parse(Path::new("bundle.toml"), v1)?,
+        files: vec![("bundle.toml".into(), v1.as_bytes().to_vec())],
+    })?;
+    let updated = store.install(&Download {
+        manifest: Manifest::parse(Path::new("bundle.toml"), v2)?,
+        files: vec![("bundle.toml".into(), v2.as_bytes().to_vec())],
+    })?;
+    assert_eq!(updated.manifest.package.version, "0.2.0");
+    // No leftover `.bak` or `.tmp` directories.
+    let entries: Vec<_> = std::fs::read_dir(store.dir())?.flatten().collect();
+    assert_eq!(entries.len(), 1);
+    Ok(())
+}

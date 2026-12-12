@@ -62,7 +62,7 @@ async fn ctrl_z_stops_the_foreground_command_and_fg_resumes_it() -> TestResult {
         for _ in 0..300 {
             if let Some(pid) = fg.pids().first().copied() {
                 let _ = std::process::Command::new("kill")
-                    .args(["-STOP", &pid.to_string()])
+                    .args(["-TSTP", &pid.to_string()])
                     .status();
                 fg.request_stop();
                 return true;
@@ -73,7 +73,7 @@ async fn ctrl_z_stops_the_foreground_command_and_fg_resumes_it() -> TestResult {
     });
     sh.run_line("sleep 1 2> /dev/null").await?;
     assert!(stopper.await?, "the command never started");
-    assert_eq!(sh.last_status(), 148);
+    assert_eq!(sh.last_status(), 146);
     assert_eq!(sh.job_count(), 1);
     sh.run_line("jobs > j.txt").await?;
     assert!(read(dir.path(), "j.txt").await?.contains("Stopped"));
@@ -780,5 +780,491 @@ printf 'hi\n' | FOO=1 "cat"
     sh.run_line(r#"printf 'one\ntwo\n' | "two" > hit.txt"#)
         .await?;
     assert_eq!(read(dir.path(), "hit.txt").await?, "two\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_pipelines_2_to_1_pipe_err_and_read() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut sh = shell(dir.path());
+    let o = out(
+        &mut sh,
+        dir.path(),
+        "sh -c 'echo out; echo err >&2' 2>&1 | sort",
+    )
+    .await?;
+    assert_eq!(o, "err\nout\n");
+    let o = out(
+        &mut sh,
+        dir.path(),
+        "sh -c 'echo out; echo err >&2' |& sort",
+    )
+    .await?;
+    assert_eq!(o, "err\nout\n");
+    let timed = tokio::time::timeout(
+        Duration::from_secs(5),
+        out(
+            &mut sh,
+            dir.path(),
+            "yes | read x; echo \"got=$x\"; yes | { read a; read b; echo \"$a,$b\"; }; while true; do echo loop; done | head -n 2",
+        ),
+    )
+    .await
+    .map_err(|_| "streaming pipeline timed out")??;
+    assert_eq!(timed, "got=y\ny,y\nloop\nloop\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_functions_builtins_and_multi_stage_pgid() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut sh = shell(dir.path());
+    let orig = sh.state().cwd().to_path_buf();
+    sh.run_line("x=parent; f() { x=child; echo done > bg.txt; }; f & wait")
+        .await?;
+    assert_eq!(sh.state().var("x"), Some("parent"));
+    assert_eq!(read(dir.path(), "bg.txt").await?, "done\n");
+    sh.run_line("cd / & wait").await?;
+    assert_eq!(sh.state().cwd(), orig.as_path());
+
+    sh.run_line("sleep 0.3 | cat &").await?;
+    let jobs = sh.jobs();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].pgid.is_some());
+    let o = out(&mut sh, dir.path(), "jobs -p").await?;
+    assert!(!o.trim().is_empty());
+    let o = out(&mut sh, dir.path(), "jobs -l").await?;
+    assert!(o.contains("Running"));
+    sh.run_line("wait").await?;
+    assert_eq!(sh.job_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stderr_pty_survives_ctrl_z_and_fg_resume() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut sh = shell(dir.path());
+    sh.state_mut().set_capture_stderr(true);
+    let fg = sh.state().foreground();
+    let stopper = tokio::spawn(async move {
+        for _ in 0..300 {
+            if let Some(pid) = fg.pids().first().copied() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let _ = std::process::Command::new("kill")
+                    .args(["-TSTP", &pid.to_string()])
+                    .status();
+                fg.request_stop();
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    });
+    sh.run_line("sh -c 'echo before >&2; sleep 0.4; echo after >&2; echo ok > done.txt'")
+        .await?;
+    assert!(stopper.await?, "command never started");
+    assert_eq!(sh.last_status(), 146);
+    assert_eq!(sh.job_count(), 1);
+    sh.run_line("fg > /dev/null").await?;
+    assert_eq!(sh.last_status(), 0);
+    assert_eq!(read(dir.path(), "done.txt").await?, "ok\n");
+    assert!(sh.state().last_stderr().contains("after"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_builtin_registers_foreground_and_kill_works() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut sh = shell(dir.path());
+    let fg = sh.state().foreground();
+    let killer = tokio::spawn(async move {
+        for _ in 0..300 {
+            if !fg.pids().is_empty() {
+                return fg.signal("TERM");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        0
+    });
+    sh.run_line("command sleep 5").await?;
+    assert!(killer.await? >= 1);
+    assert_eq!(sh.last_status(), 143);
+
+    let o = out(
+        &mut sh,
+        dir.path(),
+        "kill -l TERM; kill -l 143; kill -0 $$; echo $?",
+    )
+    .await?;
+    assert_eq!(o, "15\nTERM\n0\n");
+
+    sh.run_line("sleep 30 &").await?;
+    assert_eq!(sh.job_count(), 1);
+    sh.run_line("kill -TERM %1; wait %1").await?;
+    assert_eq!(sh.last_status(), 143);
+    assert_eq!(sh.job_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn disown_h_r_hangup_jobs_and_wait_n() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut sh = shell(dir.path());
+    sh.run_line(
+        "/usr/bin/perl -e '$SIG{HUP}=sub{exit 42}; sleep 30' & p1=$!; \
+         /usr/bin/perl -e '$SIG{HUP}=sub{exit 42}; sleep 30' & p2=$!",
+    )
+    .await?;
+    let p1 = sh.state().var("p1").ok_or("missing p1")?.to_owned();
+    let p2 = sh.state().var("p2").ok_or("missing p2")?.to_owned();
+    // Give both perl children a moment to install their SIGHUP handlers.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sh.run_line("disown -h %1").await?;
+    // %1 stays in job table with disown -h
+    assert_eq!(sh.job_count(), 2);
+    sh.hangup_jobs();
+    // Wait briefly for %2 to exit on SIGHUP
+    let mut p2_dead = false;
+    for _ in 0..40 {
+        let _ = sh.reap_jobs();
+        sh.run_line(&format!("kill -0 {p2} 2>/dev/null")).await?;
+        if sh.last_status() != 0 {
+            p2_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(p2_dead, "non-disowned job did not terminate on SIGHUP");
+    // %1 exempted by `disown -h` must still be alive
+    sh.run_line(&format!("kill -0 {p1} 2>/dev/null")).await?;
+    assert_eq!(sh.last_status(), 0, "disown -h job was killed by SIGHUP");
+    // Clean up %1
+    sh.run_line(&format!("kill -KILL {p1} 2>/dev/null; wait"))
+        .await?;
+
+    // wait -n returns status of first job to finish
+    sh.run_line("sleep 0.4 & sh -c 'exit 7' & wait -n; echo $? > wn.txt; wait")
+        .await?;
+    assert_eq!(read(dir.path(), "wn.txt").await?, "7\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_eu_traps_umask_and_exec_redirections() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut sh = shell(dir.path());
+    sh.run_line("set -eu").await?;
+    assert_eq!(
+        sh.run_line("echo $totally_unset_var 2>/dev/null").await?,
+        Flow::Exit(1)
+    );
+    assert_eq!(
+        sh.run_line("echo $((totally_unset_var + 1)) 2>/dev/null")
+            .await?,
+        Flow::Exit(1)
+    );
+
+    // Subshell EXIT trap runs on subshell exit and does not run parent EXIT trap
+    let mut sh2 = shell(dir.path());
+    sh2.run_line("trap 'echo parent > p.txt' EXIT").await?;
+    let o = out(
+        &mut sh2,
+        dir.path(),
+        "(trap 'echo sub > sub.txt' EXIT; echo inner)",
+    )
+    .await?;
+    assert_eq!(o, "inner\n");
+    assert_eq!(read(dir.path(), "sub.txt").await?, "sub\n");
+    assert!(!dir.path().join("p.txt").exists());
+
+    // DEBUG, RETURN, and signal traps
+    let o = out(
+        &mut sh2,
+        dir.path(),
+        "f() { trap 'echo ret' RETURN; echo body; }; f",
+    )
+    .await?;
+    assert_eq!(o, "body\nret\n");
+    sh2.run_line("trap 'echo sigint > sig.txt' INT").await?;
+    assert!(sh2.run_signal_trap("SIGINT").await?);
+    assert_eq!(read(dir.path(), "sig.txt").await?, "sigint\n");
+
+    // Real umask (save and restore process umask)
+    let saved_mask = out(&mut sh2, dir.path(), "umask").await?.trim().to_owned();
+    let umask_res: TestResult = async {
+        sh2.run_line("umask 0027").await?;
+        let cur = out(&mut sh2, dir.path(), "umask").await?;
+        assert_eq!(cur.trim(), "0027");
+        sh2.run_line("touch masked.txt").await?;
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.path().join("masked.txt"))?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o027, 0, "external command did not inherit umask");
+        Ok(())
+    }
+    .await;
+    let _ = sh2.run_line(&format!("umask {saved_mask}")).await;
+    umask_res?;
+
+    // Persistent `exec` redirections and extra fds (3>, >&3, 3<, <&3, 3>&-)
+    let mut sh3 = shell(dir.path());
+    sh3.run_line("exec 3> fd3.txt").await?;
+    sh3.run_line("echo alpha >&3").await?;
+    sh3.run_line("echo beta >&3").await?;
+    sh3.run_line("exec 3>&-").await?;
+    assert_eq!(read(dir.path(), "fd3.txt").await?, "alpha\nbeta\n");
+
+    sh3.run_line("exec 3< fd3.txt; read a <&3; read b <&3; exec 3<&-")
+        .await?;
+    assert_eq!(sh3.state().var("a"), Some("alpha"));
+    assert_eq!(sh3.state().var("b"), Some("beta"));
+
+    sh3.run_line("exec > persist.txt").await?;
+    sh3.run_line("echo line1").await?;
+    sh3.run_line("echo line2").await?;
+    assert_eq!(read(dir.path(), "persist.txt").await?, "line1\nline2\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_flags_eof_dir_error_and_glob_symlinks() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut sh = shell(dir.path());
+    // Sync vs async read EOF exit status both return 1
+    sh.run_line("read x < /dev/null").await?;
+    assert_eq!(sh.last_status(), 1);
+    sh.run_line("true | read x").await?;
+    assert_eq!(sh.last_status(), 1);
+
+    // read -n and read -a
+    let o = out(
+        &mut sh,
+        dir.path(),
+        "read -n 3 ch <<< hello; echo \"$ch\"; read -a words <<< 'one two three'; echo \"${words[0]}|${words[2]}|${#words[@]}\"",
+    )
+    .await?;
+    assert_eq!(o, "hel\none|three|3\n");
+
+    // read -t timeout on a slow pipe
+    sh.run_line("sleep 0.4 | read -t 0.05 timed_out").await?;
+    assert!(
+        sh.last_status() > 128,
+        "expected timeout status >128, got {}",
+        sh.last_status()
+    );
+
+    // Executing a directory without autocd prints "is a directory"
+    std::fs::create_dir(dir.path().join("adir"))?;
+    sh.run_line("./adir 2> dir.err").await?;
+    assert_eq!(sh.last_status(), 126);
+    assert!(
+        read(dir.path(), "dir.err")
+            .await?
+            .contains("is a directory")
+    );
+
+    // Glob follows directory symlinks and survives symlink cycles under globstar
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real)?;
+    std::fs::write(real.join("f.txt"), "")?;
+    std::os::unix::fs::symlink(&real, dir.path().join("link"))?;
+    std::os::unix::fs::symlink(&real, real.join("loop"))?;
+    let o = out(&mut sh, dir.path(), "echo link/*.txt").await?;
+    assert_eq!(o, "link/f.txt\n");
+    let o = out(&mut sh, dir.path(), "shopt -s globstar; echo real/**/*.txt").await?;
+    assert!(o.contains("real/f.txt"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn path_hash_cow_subshell_and_run_script() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut sh = shell(dir.path());
+    sh.run_line("/bin/echo ok >/dev/null; echo_hi=$(true); env >/dev/null")
+        .await?;
+    let h = out(&mut sh, dir.path(), "hash").await?;
+    assert!(h.contains("env="), "expected env in hash table: {h}");
+    sh.run_line("hash -d env").await?;
+    let h2 = out(&mut sh, dir.path(), "hash").await?;
+    assert!(!h2.contains("env="));
+    sh.run_line("env >/dev/null; PATH=\"$PATH\"").await?;
+    let h3 = out(&mut sh, dir.path(), "hash").await?;
+    assert!(
+        h3.contains("hash table empty"),
+        "PATH edit should clear hash: {h3}"
+    );
+
+    // CoW subshell isolation for vars and arrays
+    sh.run_line("v=outer; arr=(1 2); (v=inner; arr=(9 8); echo \"$v ${arr[@]}\" > sub.txt)")
+        .await?;
+    assert_eq!(read(dir.path(), "sub.txt").await?, "inner 9 8\n");
+    assert_eq!(sh.state().var("v"), Some("outer"));
+    let o = out(&mut sh, dir.path(), "echo \"${arr[@]}\"").await?;
+    assert_eq!(o, "1 2\n");
+
+    // run_script aborts on syntax error instead of running subsequent lines
+    sh.run_script("echo first > scr.txt\nif then\necho after >> scr.txt\n")
+        .await?;
+    assert_eq!(sh.last_status(), 2);
+    assert_eq!(read(dir.path(), "scr.txt").await?, "first\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn arrays_declare_pipestatus_rematch_and_special_vars() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut sh = shell(dir.path());
+    let o = out(
+        &mut sh,
+        dir.path(),
+        r#"
+arr=(a b c)
+arr+=(d)
+arr[1]=B
+echo "${arr[0]}|${arr[1]}|${arr[-1]}|${#arr[@]}|${!arr[@]}|${arr[@]}"
+unset 'arr[1]'
+echo "${!arr[@]}|${arr[@]}"
+declare -A map=([k1]=v1 [k2]=v2)
+map[k3]=v3
+echo "${map[k1]}|${map[k3]}|${#map[@]}|${!map[@]}"
+declare -i n=2+3
+n+=4
+echo "$n"
+f() {
+    local -a arr=(x y)
+    echo "${FUNCNAME[0]}:${arr[@]}"
+}
+f
+echo "${arr[@]}"
+false | true | sh -c 'exit 3'
+echo "${PIPESTATUS[@]}"
+true
+echo "${PIPESTATUS[@]}"
+[[ foo123bar =~ ([a-z]+)([0-9]+)([a-z]+) ]]
+echo "${BASH_REMATCH[0]}|${BASH_REMATCH[1]}|${BASH_REMATCH[2]}|${BASH_REMATCH[3]}"
+echo "$OSTYPE"
+echo hello world >/dev/null
+echo "$_"
+SECONDS=10
+echo $((SECONDS >= 10))
+echo $((PPID > 0 && UID >= 0 && EUID >= 0 && LINENO >= 1))
+"#,
+    )
+    .await?;
+    assert_eq!(
+        o,
+        "a|B|d|4|0 1 2 3|a B c d\n\
+         0 2 3|a c d\n\
+         v1|v3|3|k1 k2 k3\n\
+         9\n\
+         f:x y\n\
+         a c d\n\
+         1 0 3\n\
+         0\n\
+         foo123bar|foo|123|bar\n\
+         darwin\n\
+         world\n\
+         1\n\
+         1\n"
+    );
+
+    // SHLVL increments in ShellState::from_env()
+    let env_state = ShellState::from_env()?;
+    let shlvl: i64 = env_state.var("SHLVL").ok_or("missing SHLVL")?.parse()?;
+    assert!(shlvl >= 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn time_select_printf_v_nocasematch_hooks_procsubst_and_diagnostics() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut sh = shell(dir.path());
+
+    // time and time -p
+    sh.run_line("{ time true; } 2> t1.err").await?;
+    assert_eq!(sh.last_status(), 0);
+    let t1 = read(dir.path(), "t1.err").await?;
+    assert!(t1.contains("real\t"), "{t1}");
+    sh.run_line("{ time -p false; } 2> t2.err").await?;
+    assert_eq!(sh.last_status(), 1);
+    let t2 = read(dir.path(), "t2.err").await?;
+    assert!(t2.contains("real "), "{t2}");
+
+    // select loop
+    let o = out(
+        &mut sh,
+        dir.path(),
+        "select c in alpha beta; do echo \"$REPLY:$c\"; break; done <<< 2 2>/dev/null",
+    )
+    .await?;
+    assert_eq!(o, "2:beta\n");
+
+    // printf -v
+    let o = out(
+        &mut sh,
+        dir.path(),
+        "printf -v dst '%03d-%s' 7 ok; echo \"$dst\"",
+    )
+    .await?;
+    assert_eq!(o, "007-ok\n");
+
+    // nocasematch for case, [[ == ]], and [[ =~ ]]
+    let o = out(
+        &mut sh,
+        dir.path(),
+        "shopt -s nocasematch; case HELLO in hello) echo c;; esac; [[ Foo == foo ]] && echo g; [[ FooBar =~ ^foobar$ ]] && echo r",
+    )
+    .await?;
+    assert_eq!(o, "c\ng\nr\n");
+
+    // chpwd / precmd / preexec hooks preserve $?
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub)?;
+    sh.run_line("chpwd() { echo chpwd >> hooks.txt; }").await?;
+    sh.run_line("on_precmd() { echo precmd >> hooks.txt; }; precmd_functions=(on_precmd)")
+        .await?;
+    sh.run_line("preexec() { echo \"preexec:$1\" >> hooks.txt; }")
+        .await?;
+    sh.run_line("cd sub").await?;
+    sh.run_line("false").await?;
+    assert_eq!(sh.last_status(), 1);
+    sh.run_precmd().await?;
+    sh.run_preexec("ls -la").await?;
+    assert_eq!(sh.last_status(), 1, "hooks must preserve $?");
+    assert_eq!(
+        read(&sub, "hooks.txt").await?,
+        "chpwd\nprecmd\npreexec:ls -la\n"
+    );
+
+    // Streaming process substitution including `< <(cmd)` and `> >(cmd)`
+    let o = out(
+        &mut sh,
+        &sub,
+        "cat < <(echo from-in); echo to-out > >(cat > pout.txt); cat pout.txt; cat <(yes | head -n 2)",
+    )
+    .await?;
+    assert_eq!(o, "from-in\nto-out\ny\ny\n");
+
+    // Spanned diagnostics with caret and hint
+    let err = sh
+        .run_line("echo a\necho )")
+        .await
+        .err()
+        .ok_or("expected parse error")?;
+    assert!(err.is_parse());
+    let span = err.span().ok_or("expected span")?;
+    assert_eq!(span.line, 2);
+    assert_eq!(span.col, 6);
+    let diag = err.format_diagnostic("echo a\necho )", Some("demo.xsh"));
+    assert!(diag.contains("demo.xsh:2:6"), "{diag}");
+    assert!(diag.contains("2 | echo )"), "{diag}");
+    assert!(diag.contains("     ^"), "{diag}");
+
+    // Failing command tracking inside a pipeline
+    sh.run_line("echo hi | rushy-pipe-missing-xyz 2>/dev/null")
+        .await?;
+    assert_eq!(sh.last_status(), 127);
+    assert_eq!(sh.last_not_found(), Some("rushy-pipe-missing-xyz"));
     Ok(())
 }

@@ -1859,6 +1859,11 @@ extension TerminalView {
         renderOwner.semanticPromptRow(searchingUpward: false)
     }
 
+    // xsh vendor patch: extract output of the most recent OSC 133 command block
+    public nonisolated func lastCommandOutput() -> String? {
+        renderOwner.lastCommandOutput()
+    }
+
     /// Performs DECSTR through the normal parser feed path.
     public nonisolated func softReset() {
         feedSender.feed(text: "\u{1b}[!p")
@@ -2655,9 +2660,10 @@ extension TerminalView {
     {
         let capturedTitle = title
         let capturedBody = body
-        onMain {
-            let _ = capturedTitle
-            let _ = capturedBody
+        onMain { [weak self] in
+            guard let self else { return }
+            // xsh vendor patch: forward OSC 9 / OSC 777 notifications to view delegate
+            self.terminalDelegate?.notify(source: self, title: capturedTitle, body: capturedBody)
         }
     }
     
@@ -4797,6 +4803,15 @@ extension TerminalView {
     public nonisolated func send(data: ArraySlice<UInt8>)
     {
         inputSender.send(data: data)
+        // xsh vendor patch: notify host of main-thread user input for broadcast mode
+        #if os(macOS)
+        if Thread.isMainThread {
+            let bytes = Array(data)
+            MainActor.assumeIsolated {
+                onUserInputBytes?(bytes)
+            }
+        }
+        #endif
     }
     
     /**

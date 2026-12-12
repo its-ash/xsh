@@ -92,7 +92,17 @@ pub enum Sub {
     /// Scan the local network for ADB devices on Wi-Fi.
     AdbFind,
     /// Connect to an ADB device found by `adb-find`.
-    AdbConnect,
+    AdbConnect {
+        /// Optional arguments (`--rescan`, index, `ip:port`, or `pair <ip:port> <code>`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Jump to a frequent or recent directory from history.
+    Z {
+        /// Substrings to match against visited directories (or `-l` to list).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        query: Vec<String>,
+    },
     /// List multiplexer sessions.
     Ls,
     /// Kill a multiplexer session and its panes.
@@ -288,9 +298,21 @@ pub enum AiCmd {
         /// Autopilot: run each command and edit without a question. The safety checks stay on.
         #[arg(long)]
         auto: bool,
+        /// Continue the most recent Claude Code session in this directory.
+        #[arg(long = "continue")]
+        continue_session: bool,
+        /// Resume a specific Claude Code session by id.
+        #[arg(long, value_name = "SESSION_ID")]
+        resume: Option<String>,
         /// The goal.
         #[arg(required = true, trailing_var_arg = true)]
         goal: Vec<String>,
+    },
+    /// Interactive multi-turn AI chat in the terminal.
+    Chat {
+        /// Optional opening message.
+        #[arg(trailing_var_arg = true)]
+        prompt: Vec<String>,
     },
     /// Show which provider and model are configured.
     Status,
@@ -323,6 +345,12 @@ pub enum HistoryCmd {
         /// Maximum results.
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
+        /// Only show commands run in the current directory.
+        #[arg(long)]
+        cwd: bool,
+        /// Only show commands that exited with status 0.
+        #[arg(long)]
+        ok: bool,
     },
     /// Write the history as JSON.
     Export {
@@ -422,7 +450,7 @@ mod tests {
         }
         let cli = Cli::try_parse_from(["xsh", "ai", "claude", "--auto", "fix", "the", "tests"])?;
         let Some(Sub::Ai(AiArgs {
-            cmd: AiCmd::Claude { auto, goal },
+            cmd: AiCmd::Claude { auto, goal, .. },
             ..
         })) = cli.sub
         else {

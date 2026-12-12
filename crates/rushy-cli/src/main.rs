@@ -18,6 +18,7 @@ mod highlight;
 mod hist;
 mod hud;
 mod keys;
+mod look;
 mod man;
 mod mcp;
 mod pretty;
@@ -63,8 +64,9 @@ pub(crate) async fn dispatch(app: &mut App, sub: Sub) -> Result<i32> {
             let name = name.unwrap_or_else(|| DEFAULT_SESSION.to_owned());
             client::attach(app, &name, true).await
         }
-        Sub::AdbFind => adb::find(app.paths.data_dir()).await,
-        Sub::AdbConnect => adb::connect(app.paths.data_dir()).await,
+        Sub::AdbFind => adb::find_in(app).await,
+        Sub::AdbConnect { args } => adb::connect_in(app, &args).await,
+        Sub::Z { query } => cmds::jump(app, &query).await,
         Sub::Ls => client::list(app).await,
         Sub::KillSession { name } => client::kill(app, &name).await,
         Sub::Server => client::serve(app).await,
@@ -78,7 +80,11 @@ async fn run_once(app: &mut App, line: &str) -> i32 {
         Ok(Flow::Exit(code)) => code,
         Ok(Flow::Continue) => app.shell.last_status(),
         Err(e) => {
-            eprintln!("xsh: {e}");
+            if e.is_parse() {
+                look::print_syntax_error(&app.theme, app.cfg.ui.screen_reader, &e, line, None);
+            } else {
+                look::print_error(&app.theme, app.cfg.ui.screen_reader, &e.to_string());
+            }
             2
         }
     }
@@ -87,7 +93,53 @@ async fn run_once(app: &mut App, line: &str) -> i32 {
 /// Runs the lines of `text` as a script; a construct that spans lines
 /// (`if` … `fi`, a quote) runs once it is complete.
 async fn run_block(app: &mut App, text: &str, name: &str) -> i32 {
+    // Fast O(N) streaming path through `rushy-core` when the script does not
+    // invoke binary-only commands (`bundle`, `ai`, `theme`, `config`, `z`, etc.).
+    let uses_own = text.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return false;
+        }
+        let first = trimmed.split_whitespace().next().unwrap_or_default();
+        matches!(
+            first,
+            "bundle"
+                | "ai"
+                | "theme"
+                | "config"
+                | "history"
+                | "help"
+                | "adb-find"
+                | "adb-connect"
+                | "z"
+        )
+    });
+    if !uses_own && app.shell.state().aliases().is_empty() {
+        return match app.shell.run_script(text).await {
+            Ok(Flow::Exit(code)) => code,
+            Ok(Flow::Continue) => app.shell.last_status(),
+            Err(e) => {
+                if e.is_parse() {
+                    look::print_syntax_error(
+                        &app.theme,
+                        app.cfg.ui.screen_reader,
+                        &e,
+                        text,
+                        Some(name),
+                    );
+                } else {
+                    look::print_error(
+                        &app.theme,
+                        app.cfg.ui.screen_reader,
+                        &format!("{name}: {e}"),
+                    );
+                }
+                2
+            }
+        };
+    }
     let mut buf = String::new();
+    let mut start_line = 1usize;
     for (i, line) in text.lines().enumerate() {
         if i == 0 && line.starts_with("#!") {
             continue;
@@ -97,6 +149,7 @@ async fn run_block(app: &mut App, text: &str, name: &str) -> i32 {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
+            start_line = i + 1;
         } else {
             buf.push('\n');
         }
@@ -106,15 +159,33 @@ async fn run_block(app: &mut App, text: &str, name: &str) -> i32 {
             Ok(Flow::Continue) => buf.clear(),
             Err(Error::Incomplete) => {}
             Err(e) => {
-                eprintln!("xsh: {name}:{}: {e}", i + 1);
-                buf.clear();
+                let loc = format!("{name}:{start_line}");
+                if e.is_parse() {
+                    look::print_syntax_error(
+                        &app.theme,
+                        app.cfg.ui.screen_reader,
+                        &e,
+                        &buf,
+                        Some(&loc),
+                    );
+                } else {
+                    look::print_error(&app.theme, app.cfg.ui.screen_reader, &format!("{loc}: {e}"));
+                }
+                return 2;
             }
         }
     }
     if buf.is_empty() {
         app.shell.last_status()
     } else {
-        eprintln!("xsh: {name}: {}", Error::Incomplete);
+        let loc = format!("{name}:{start_line}");
+        look::print_syntax_error(
+            &app.theme,
+            app.cfg.ui.screen_reader,
+            &Error::Incomplete,
+            &buf,
+            Some(&loc),
+        );
         2
     }
 }
@@ -133,7 +204,11 @@ async fn run_rc(app: &mut App) {
             app.cfg.history.enabled = record;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => eprintln!("xsh: {}: {e}", path.display()),
+        Err(e) => look::print_error(
+            &app.theme,
+            app.cfg.ui.screen_reader,
+            &format!("{}: {e}", path.display()),
+        ),
     }
 }
 
@@ -160,15 +235,25 @@ async fn script(app: &mut App) -> Result<i32> {
             Ok(Flow::Continue) => buf.clear(),
             Err(Error::Incomplete) => {}
             Err(e) => {
-                eprintln!("xsh: {e}");
-                buf.clear();
+                if e.is_parse() {
+                    look::print_syntax_error(&app.theme, app.cfg.ui.screen_reader, &e, &buf, None);
+                } else {
+                    look::print_error(&app.theme, app.cfg.ui.screen_reader, &e.to_string());
+                }
+                return Ok(2);
             }
         }
     }
     if buf.is_empty() {
         Ok(app.shell.last_status())
     } else {
-        eprintln!("xsh: {}", Error::Incomplete);
+        look::print_syntax_error(
+            &app.theme,
+            app.cfg.ui.screen_reader,
+            &Error::Incomplete,
+            &buf,
+            None,
+        );
         Ok(2)
     }
 }
@@ -181,8 +266,29 @@ const SHELL_STACK: usize = 512 * 1024 * 1024;
 /// Stack size for runtime worker threads (background jobs run there).
 const WORKER_STACK: usize = 64 * 1024 * 1024;
 
-/// Fast path for `-c` shell invocations that skips building `clap`'s full
-/// subcommand tree; any other flag or subcommand falls back to `Cli::parse()`.
+/// Known subcommands that must fall through to `clap`.
+const KNOWN_SUBS: &[&str] = &[
+    "bundle",
+    "ai",
+    "history",
+    "theme",
+    "attach",
+    "new",
+    "adb-find",
+    "adb-connect",
+    "z",
+    "ls",
+    "kill-session",
+    "config",
+    "server",
+    "app",
+    "mcp",
+    "help",
+];
+
+/// Fast path for `-c` and script-file shell invocations that skips building
+/// `clap`'s full subcommand tree; any other flag or subcommand falls back to
+/// `Cli::parse()`.
 fn try_parse_fast() -> Option<Cli> {
     let mut it = std::env::args_os();
     let _prog = it.next()?;
@@ -216,14 +322,65 @@ fn try_parse_fast() -> Option<Cli> {
                     sub: None,
                 });
             }
-            _ => return None,
+            s if s.starts_with('-') || KNOWN_SUBS.contains(&s) => return None,
+            script_str => {
+                let script = Some(std::path::PathBuf::from(script_str));
+                let mut args = Vec::new();
+                for rest in it {
+                    args.push(rest.into_string().ok()?);
+                }
+                return Some(Cli {
+                    command: None,
+                    xtrace,
+                    errexit,
+                    noexec,
+                    norc,
+                    script,
+                    args,
+                    theme: None,
+                    screen_reader: false,
+                    no_color: false,
+                    sub: None,
+                });
+            }
         }
     }
     None
 }
 
+/// Whether `cli` is a fast utility/bridge subcommand that needs neither the
+/// 512 MiB shell recursion stack nor a multi-threaded Tokio worker pool.
+fn is_lightweight(cli: &Cli) -> bool {
+    matches!(
+        cli.sub,
+        Some(
+            Sub::App(
+                AppCmd::State
+                    | AppCmd::Registry
+                    | AppCmd::SetProfiles
+                    | AppCmd::AiSet { .. }
+                    | AppCmd::AiUnset { .. }
+                    | AppCmd::AiKey { .. }
+                    | AppCmd::AiModels { .. }
+                    | AppCmd::UpdateCheck
+            ) | Sub::Config(_)
+                | Sub::Theme { .. }
+                | Sub::History(_)
+                | Sub::Ls
+                | Sub::KillSession { .. }
+                | Sub::Mcp { .. }
+        )
+    )
+}
+
 fn main() -> Result<ExitCode> {
     let cli = try_parse_fast().unwrap_or_else(Cli::parse);
+    if is_lightweight(&cli) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return rt.block_on(run(cli));
+    }
     let single_shot = cli.sub.is_none()
         && (cli.command.is_some() || cli.script.is_some() || !std::io::stdin().is_terminal());
     let rt = if single_shot {
@@ -244,6 +401,7 @@ fn main() -> Result<ExitCode> {
         .map_err(|_| anyhow::anyhow!("the shell thread panicked"))?
 }
 
+#[expect(clippy::too_many_lines, reason = "top-level CLI mode dispatch")]
 async fn run(cli: Cli) -> Result<ExitCode> {
     // The MCP server speaks JSON on standard output: no config, no shell.
     if let Some(Sub::Mcp { socket }) = &cli.sub {
@@ -267,8 +425,31 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         && shell_sub
         && cli.script.is_none()
         && std::io::stdin().is_terminal();
-    let need_theme = interactive || cli.sub.is_some();
-    let load_bundles = !cli.norc || cli.sub.is_some();
+    let need_theme = interactive
+        || matches!(
+            cli.sub,
+            Some(
+                Sub::Theme { .. }
+                    | Sub::Ai(_)
+                    | Sub::Attach { .. }
+                    | Sub::New { .. }
+                    | Sub::Config(_)
+                    | Sub::Bundle(_)
+                    | Sub::History(_)
+                    | Sub::App(AppCmd::State | AppCmd::AgentRunner { .. })
+            )
+        );
+    let load_bundles = match &cli.sub {
+        None => !cli.norc,
+        Some(
+            Sub::Bundle(_)
+            | Sub::Ai(_)
+            | Sub::App(AppCmd::State | AppCmd::AgentRunner { .. })
+            | Sub::Attach { .. }
+            | Sub::New { .. },
+        ) => true,
+        Some(_) => false,
+    };
     let mut app = App::load(overrides, interactive, need_theme, load_bundles)?;
     app.shell.state_mut().set_interactive(interactive);
     for (on, name) in [
@@ -277,12 +458,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         (cli.noexec, "noexec"),
     ] {
         if on && !app.shell.state_mut().set_option(name, true) {
-            eprintln!("xsh: option `{name}` is not supported");
+            look::print_warn(
+                &app.theme,
+                app.cfg.ui.screen_reader,
+                &format!("option `{name}` is not supported"),
+            );
         }
     }
     if interactive && !cli.norc {
-        let _ = app.refresh_effects();
         run_rc(&mut app).await;
+        let startup_hooks = app.refresh_effects();
+        app.run_hooks(startup_hooks).await;
     }
     let status = if let Some(line) = cli.command {
         if !cli.norc {
@@ -306,7 +492,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 run_block(&mut app, &String::from_utf8_lossy(&bytes), &name).await
             }
             Err(e) => {
-                eprintln!("xsh: {name}: {e}");
+                look::print_error(
+                    &app.theme,
+                    app.cfg.ui.screen_reader,
+                    &format!("{name}: {e}"),
+                );
                 127
             }
         }
@@ -314,7 +504,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         match dispatch(&mut app, sub).await {
             Ok(code) => code,
             Err(e) => {
-                eprintln!("xsh: {e:#}");
+                look::print_error(&app.theme, app.cfg.ui.screen_reader, &format!("{e:#}"));
                 1
             }
         }
@@ -326,12 +516,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         script(&mut app).await?
     };
+    if interactive {
+        app.shell.hangup_jobs();
+    }
     // `exit` already ran (and cleared) the EXIT trap; this covers the end of
     // `-c`, a script, standard input, and Ctrl-D at the prompt.
     if shell_sub {
         app.shell.state_mut().set_last_status(status);
         if let Err(e) = app.shell.run_exit_trap().await {
-            eprintln!("xsh: {e}");
+            look::print_error(&app.theme, app.cfg.ui.screen_reader, &e.to_string());
         }
     }
     Ok(ExitCode::from(

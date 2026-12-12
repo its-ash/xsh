@@ -1,12 +1,14 @@
-//! Word expansion: braces, tilde, parameters, command and arithmetic
+//! Word expansion: braces, tilde, parameters, arrays, command and arithmetic
 //! substitution, field splitting, and file name patterns.
 
 use std::borrow::Cow;
+use std::path::Path;
 
-use crate::ast::{List, Param, ParamOp, ReplaceMode, Seg, Word};
+use crate::ast::{Param, ParamOp, ReplaceMode, Seg, Word};
 use crate::exec::{BoxFut, Ctx};
 use crate::glob::{self, Compiled, GlobOpts};
 use crate::parser::is_var_name;
+use crate::state::ArrayKind;
 use crate::{Result, arith};
 
 /// An expansion result; `Err` holds a message for standard error.
@@ -210,6 +212,32 @@ impl Fields {
         }
     }
 
+    fn emit_list(&mut self, list: &[String], quoted: bool, at_mode: bool) {
+        if quoted && at_mode {
+            for (i, p) in list.iter().enumerate() {
+                if i > 0 {
+                    self.end();
+                }
+                self.quoted(p);
+            }
+        } else if quoted {
+            let sep = self
+                .ifs
+                .chars()
+                .next()
+                .map(String::from)
+                .unwrap_or_default();
+            self.quoted(&list.join(&sep));
+        } else {
+            for (i, p) in list.iter().enumerate() {
+                if i > 0 && self.has {
+                    self.end();
+                }
+                self.split(p);
+            }
+        }
+    }
+
     fn finish(mut self) -> Vec<Vec<(char, bool)>> {
         if self.has || !self.cur.is_empty() {
             self.end();
@@ -231,7 +259,7 @@ pub(crate) fn split_fields(s: &str, ifs: &str, max: usize) -> Vec<String> {
     let is_ws = |c: char| ifs.contains(c) && c.is_whitespace();
     let mut rest = s.trim_start_matches(is_ws);
     while !rest.is_empty() {
-        if out.len() + 1 == max {
+        if max > 0 && out.len() + 1 == max {
             out.push(rest.trim_end_matches(is_ws).to_owned());
             return out;
         }
@@ -259,8 +287,7 @@ fn bounds(s: &str) -> Vec<usize> {
     s.char_indices().map(|(i, _)| i).chain([s.len()]).collect()
 }
 
-fn remove_prefix(val: &str, pat: &str, longest: bool) -> String {
-    let compiled = Compiled::new(pat);
+fn remove_prefix_compiled(val: &str, compiled: &Compiled, longest: bool) -> String {
     if let Some(lit) = compiled.as_literal() {
         return val.strip_prefix(lit).unwrap_or(val).to_owned();
     }
@@ -286,8 +313,7 @@ fn remove_prefix(val: &str, pat: &str, longest: bool) -> String {
     found.map_or_else(|| val.to_owned(), |i| val[b[i]..].to_owned())
 }
 
-fn remove_suffix(val: &str, pat: &str, longest: bool) -> String {
-    let compiled = Compiled::new(pat);
+fn remove_suffix_compiled(val: &str, compiled: &Compiled, longest: bool) -> String {
     if let Some(lit) = compiled.as_literal() {
         return val.strip_suffix(lit).unwrap_or(val).to_owned();
     }
@@ -313,11 +339,7 @@ fn remove_suffix(val: &str, pat: &str, longest: bool) -> String {
     found.map_or_else(|| val.to_owned(), |i| val[..b[i]].to_owned())
 }
 
-fn replace(val: &str, pat: &str, with: &str, mode: ReplaceMode) -> String {
-    if pat.is_empty() {
-        return val.to_owned();
-    }
-    let compiled = Compiled::new(pat);
+fn replace_compiled(val: &str, compiled: &Compiled, with: &str, mode: ReplaceMode) -> String {
     if let Some(lit) = compiled.as_literal() {
         if lit.is_empty() {
             return val.to_owned();
@@ -399,6 +421,115 @@ fn replace(val: &str, pat: &str, with: &str, mode: ReplaceMode) -> String {
     }
 }
 
+#[cfg(test)]
+fn remove_prefix(val: &str, pat: &str, longest: bool) -> String {
+    remove_prefix_compiled(val, &Compiled::new(pat), longest)
+}
+
+#[cfg(test)]
+fn remove_suffix(val: &str, pat: &str, longest: bool) -> String {
+    remove_suffix_compiled(val, &Compiled::new(pat), longest)
+}
+
+#[cfg(test)]
+fn replace(val: &str, pat: &str, with: &str, mode: ReplaceMode) -> String {
+    if pat.is_empty() {
+        return val.to_owned();
+    }
+    replace_compiled(val, &Compiled::new(pat), with, mode)
+}
+
+fn slice_string(name: &str, v: &str, off: i64, len_arg: Option<i64>) -> Exp<String> {
+    if v.is_ascii() {
+        let len = i64::try_from(v.len()).unwrap_or(i64::MAX);
+        let start = if off < 0 {
+            len.saturating_add(off).max(0)
+        } else {
+            off.min(len)
+        };
+        let end = match len_arg {
+            None => len,
+            Some(n) if n < 0 => {
+                let e = len.saturating_add(n);
+                if e < start {
+                    return Err(format!("xsh: {name}: substring expression < 0"));
+                }
+                e
+            }
+            Some(n) => start.saturating_add(n).min(len),
+        };
+        let (s, e) = (
+            usize::try_from(start).unwrap_or(0),
+            usize::try_from(end).unwrap_or(0),
+        );
+        return Ok(v.get(s..e.max(s)).unwrap_or_default().to_owned());
+    }
+    let chars: Vec<char> = v.chars().collect();
+    let len = i64::try_from(chars.len()).unwrap_or(i64::MAX);
+    let start = if off < 0 {
+        len.saturating_add(off).max(0)
+    } else {
+        off.min(len)
+    };
+    let end = match len_arg {
+        None => len,
+        Some(n) if n < 0 => {
+            let e = len.saturating_add(n);
+            if e < start {
+                return Err(format!("xsh: {name}: substring expression < 0"));
+            }
+            e
+        }
+        Some(n) => start.saturating_add(n).min(len),
+    };
+    let (s, e) = (
+        usize::try_from(start).unwrap_or(0),
+        usize::try_from(end).unwrap_or(0),
+    );
+    Ok(chars.get(s..e.max(s)).unwrap_or_default().iter().collect())
+}
+
+fn slice_list(list: &[String], off: i64, len_arg: Option<i64>) -> Exp<Vec<String>> {
+    let len = i64::try_from(list.len()).unwrap_or(i64::MAX);
+    let start = if off < 0 {
+        len.saturating_add(off).max(0)
+    } else {
+        off.min(len)
+    };
+    let end = match len_arg {
+        None => len,
+        Some(n) if n < 0 => return Err("xsh: substring expression < 0".into()),
+        Some(n) => start.saturating_add(n).min(len),
+    };
+    let (s, e) = (
+        usize::try_from(start).unwrap_or(0),
+        usize::try_from(end).unwrap_or(0),
+    );
+    Ok(list.get(s..e.max(s)).unwrap_or_default().to_vec())
+}
+
+fn case_upper(v: &str, all: bool) -> String {
+    if all {
+        v.to_uppercase()
+    } else {
+        let mut c = v.chars();
+        c.next()
+            .map(|f| f.to_uppercase().chain(c).collect())
+            .unwrap_or_default()
+    }
+}
+
+fn case_lower(v: &str, all: bool) -> String {
+    if all {
+        v.to_lowercase()
+    } else {
+        let mut c = v.chars();
+        c.next()
+            .map(|f| f.to_lowercase().chain(c).collect())
+            .unwrap_or_default()
+    }
+}
+
 fn unquoted_lit(w: &Word) -> Option<&str> {
     match w.segs.as_slice() {
         [
@@ -416,6 +547,20 @@ fn any_lit(w: &Word) -> Option<&str> {
         [Seg::Lit { text, .. }] => Some(text.as_str()),
         _ => None,
     }
+}
+
+fn lookup_passwd_home(user: &str) -> Option<String> {
+    let content = std::fs::read_to_string("/etc/passwd").ok()?;
+    for line in content.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        if fields.next() == Some(user) {
+            return fields.nth(4).filter(|h| !h.is_empty()).map(str::to_owned);
+        }
+    }
+    None
 }
 
 impl Ctx<'_> {
@@ -462,7 +607,8 @@ impl Ctx<'_> {
     }
 
     /// Synchronous fast path for expanding `w` into `out` when no brace
-    /// expansion, command/process substitution, or word-splitting is needed.
+    /// expansion, array expansion, command/process substitution, or
+    /// word-splitting is needed.
     pub(crate) fn try_expand_fields_into_sync(
         &mut self,
         w: &Word,
@@ -487,6 +633,8 @@ impl Ctx<'_> {
                         Param {
                             name,
                             op: ParamOp::Plain,
+                            subscript: None,
+                            keys: false,
                         },
                     quoted,
                 },
@@ -516,7 +664,13 @@ impl Ctx<'_> {
                 && segs.iter().all(|s| match s {
                     Seg::Lit { quoted: true, .. } | Seg::Arith { quoted: true, .. } => true,
                     Seg::Param {
-                        param: Param { name, .. },
+                        param:
+                            Param {
+                                name,
+                                subscript: None,
+                                keys: false,
+                                ..
+                            },
                         quoted: true,
                     } => name != "@" && name != "*",
                     _ => false,
@@ -616,33 +770,33 @@ impl Ctx<'_> {
                     Param {
                         name,
                         op: ParamOp::Plain,
+                        subscript: None,
+                        keys: false,
                     },
                 quoted,
             } if name == "@" || name == "*" => {
                 let list = self.state.positional().to_vec();
-                if *quoted && name == "@" {
-                    for (i, p) in list.iter().enumerate() {
-                        if i > 0 {
-                            f.end();
-                        }
-                        f.quoted(p);
-                    }
-                } else if *quoted {
-                    let sep = self
-                        .ifs()
-                        .chars()
-                        .next()
-                        .map(String::from)
-                        .unwrap_or_default();
-                    f.quoted(&list.join(&sep));
-                } else {
-                    for (i, p) in list.iter().enumerate() {
-                        if i > 0 && f.has {
-                            f.end();
-                        }
-                        f.split(p);
-                    }
-                }
+                f.emit_list(&list, *quoted, name == "@");
+            }
+            Seg::Param { param, quoted } if param.keys => {
+                let list = self.state.array_keys(&param.name);
+                let at_mode = param.subscript.as_deref().and_then(Word::plain) == Some("@");
+                f.emit_list(&list, *quoted, at_mode);
+            }
+            Seg::Param { param, quoted }
+                if !matches!(param.op, ParamOp::Length)
+                    && param
+                        .subscript
+                        .as_deref()
+                        .and_then(Word::plain)
+                        .is_some_and(|s| s == "@" || s == "*") =>
+            {
+                let at_mode = param.subscript.as_deref().and_then(Word::plain) == Some("@");
+                let list = match self.expand_array_all(param).await? {
+                    Ok(l) => l,
+                    Err(e) => return Ok(Err(e)),
+                };
+                f.emit_list(&list, *quoted, at_mode);
             }
             _ => {
                 let quoted = match seg {
@@ -663,6 +817,116 @@ impl Ctx<'_> {
             }
         }
         Ok(Ok(()))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn expand_array_all(&mut self, p: &Param) -> Result<Exp<Vec<String>>> {
+        let name = p.name.as_str();
+        let existing = self.state.array_elements(name);
+        let is_set = existing.is_some();
+        let is_empty = existing.as_ref().is_none_or(Vec::is_empty);
+        let unset = |colon: bool| !is_set || (colon && is_empty);
+        let elems = existing.unwrap_or_default();
+        Ok(Ok(match &p.op {
+            ParamOp::Plain => elems,
+            ParamOp::Default { colon, word } => {
+                if unset(*colon) {
+                    match self.expand_single(word).await? {
+                        Ok(s) => vec![s],
+                        Err(e) => return Ok(Err(e)),
+                    }
+                } else {
+                    elems
+                }
+            }
+            ParamOp::Alt { colon, word } => {
+                if unset(*colon) {
+                    Vec::new()
+                } else {
+                    match self.expand_single(word).await? {
+                        Ok(s) => vec![s],
+                        Err(e) => return Ok(Err(e)),
+                    }
+                }
+            }
+            ParamOp::Error { colon, word } => {
+                if unset(*colon) {
+                    let msg = match self.expand_single(word).await? {
+                        Ok(s) if !s.is_empty() => s,
+                        Ok(_) => "parameter null or not set".to_owned(),
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    return Ok(Err(format!("xsh: {name}: {msg}")));
+                }
+                elems
+            }
+            ParamOp::Assign { .. } => {
+                return Ok(Err(format!("xsh: ${name}: cannot assign in this way")));
+            }
+            ParamOp::Length => vec![elems.len().to_string()],
+            ParamOp::Prefix { longest, pattern } => match self.expand_pattern(pattern).await? {
+                Ok(pat) => {
+                    let c = self.compiled_glob(&pat);
+                    elems
+                        .iter()
+                        .map(|v| remove_prefix_compiled(v, &c, *longest))
+                        .collect()
+                }
+                Err(e) => return Ok(Err(e)),
+            },
+            ParamOp::Suffix { longest, pattern } => match self.expand_pattern(pattern).await? {
+                Ok(pat) => {
+                    let c = self.compiled_glob(&pat);
+                    elems
+                        .iter()
+                        .map(|v| remove_suffix_compiled(v, &c, *longest))
+                        .collect()
+                }
+                Err(e) => return Ok(Err(e)),
+            },
+            ParamOp::Replace {
+                mode,
+                pattern,
+                with,
+            } => {
+                let pat = match self.expand_pattern(pattern).await? {
+                    Ok(p) => p,
+                    Err(e) => return Ok(Err(e)),
+                };
+                let with = match self.expand_single(with).await? {
+                    Ok(w) => w,
+                    Err(e) => return Ok(Err(e)),
+                };
+                if pat.is_empty() {
+                    elems
+                } else {
+                    let c = self.compiled_glob(&pat);
+                    elems
+                        .iter()
+                        .map(|v| replace_compiled(v, &c, &with, *mode))
+                        .collect()
+                }
+            }
+            ParamOp::Slice { offset, length } => {
+                let off = match self.arith_word(offset).await? {
+                    Ok(n) => n,
+                    Err(e) => return Ok(Err(e)),
+                };
+                let len_arg = match length {
+                    None => None,
+                    Some(l) => match self.arith_word(l).await? {
+                        Ok(n) => Some(n),
+                        Err(e) => return Ok(Err(e)),
+                    },
+                };
+                match slice_list(&elems, off, len_arg) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            ParamOp::Upper { all } => elems.iter().map(|v| case_upper(v, *all)).collect(),
+            ParamOp::Lower { all } => elems.iter().map(|v| case_lower(v, *all)).collect(),
+        }))
     }
 
     fn check_unset(&self, name: &str, has: bool) -> Exp<()> {
@@ -694,15 +958,15 @@ impl Ctx<'_> {
         if let Err(e) = self.check_unset(name, has) {
             return Some(Err(e));
         }
-        let off = match arith::eval(off_s, self.state) {
+        let off = match self.eval_arith_cached(off_s) {
             Ok(n) => n,
-            Err(e) => return Some(Err(format!("xsh: {}: {e}", off_s.trim()))),
+            Err(e) => return Some(Err(e)),
         };
         let len_arg = match len_s {
             None => None,
-            Some(ls) => match arith::eval(ls, self.state) {
+            Some(ls) => match self.eval_arith_cached(ls) {
                 Ok(n) => Some(n),
-                Err(e) => return Some(Err(format!("xsh: {}: {e}", ls.trim()))),
+                Err(e) => return Some(Err(e)),
             },
         };
         let val = self.state.lookup_cow(name);
@@ -710,38 +974,21 @@ impl Ctx<'_> {
         if !v.is_ascii() {
             return None;
         }
-        let len = i64::try_from(v.len()).unwrap_or(i64::MAX);
-        let start = if off < 0 {
-            len.saturating_add(off).max(0)
-        } else {
-            off.min(len)
-        };
-        let end = match len_arg {
-            None => len,
-            Some(n) if n < 0 => {
-                let e = len.saturating_add(n);
-                if e < start {
-                    return Some(Err(format!("xsh: {name}: substring expression < 0")));
-                }
-                e
+        match slice_string(name, v, off, len_arg) {
+            Ok(s) => {
+                out.push_str(&s);
+                Some(Ok(()))
             }
-            Some(n) => start.saturating_add(n).min(len),
-        };
-        let (s, e) = (
-            usize::try_from(start).unwrap_or(0),
-            usize::try_from(end).unwrap_or(0),
-        );
-        out.push_str(v.get(s..e.max(s)).unwrap_or_default());
-        Some(Ok(()))
+            Err(e) => Some(Err(e)),
+        }
     }
 
-    fn try_expand_param_sync(
-        &mut self,
-        name: &str,
-        op: &ParamOp,
-        out: &mut String,
-    ) -> Option<Exp<()>> {
-        match op {
+    fn try_expand_param_sync(&mut self, p: &Param, out: &mut String) -> Option<Exp<()>> {
+        if p.subscript.is_some() || p.keys {
+            return None;
+        }
+        let name = p.name.as_str();
+        match &p.op {
             ParamOp::Plain => {
                 let val = match name {
                     "@" | "*" if self.state.positional().is_empty() => None,
@@ -777,25 +1024,27 @@ impl Ctx<'_> {
             }
             ParamOp::Prefix { longest, pattern } => {
                 let pat = unquoted_lit(pattern)?;
-                let val = self.state.lookup_cow(name);
+                let val = self.state.lookup_cow(name).map(Cow::into_owned);
                 if let Err(e) = self.check_unset(name, val.is_some()) {
                     return Some(Err(e));
                 }
-                out.push_str(&remove_prefix(
+                let compiled = self.compiled_glob(pat);
+                out.push_str(&remove_prefix_compiled(
                     val.as_deref().unwrap_or_default(),
-                    pat,
+                    &compiled,
                     *longest,
                 ));
             }
             ParamOp::Suffix { longest, pattern } => {
                 let pat = unquoted_lit(pattern)?;
-                let val = self.state.lookup_cow(name);
+                let val = self.state.lookup_cow(name).map(Cow::into_owned);
                 if let Err(e) = self.check_unset(name, val.is_some()) {
                     return Some(Err(e));
                 }
-                out.push_str(&remove_suffix(
+                let compiled = self.compiled_glob(pat);
+                out.push_str(&remove_suffix_compiled(
                     val.as_deref().unwrap_or_default(),
-                    pat,
+                    &compiled,
                     *longest,
                 ));
             }
@@ -805,16 +1054,21 @@ impl Ctx<'_> {
                 with,
             } => {
                 let (pat, rep) = (unquoted_lit(pattern)?, any_lit(with)?);
-                let val = self.state.lookup_cow(name);
+                let val = self.state.lookup_cow(name).map(Cow::into_owned);
                 if let Err(e) = self.check_unset(name, val.is_some()) {
                     return Some(Err(e));
                 }
-                out.push_str(&replace(
-                    val.as_deref().unwrap_or_default(),
-                    pat,
-                    rep,
-                    *mode,
-                ));
+                if pat.is_empty() {
+                    out.push_str(val.as_deref().unwrap_or_default());
+                } else {
+                    let compiled = self.compiled_glob(pat);
+                    out.push_str(&replace_compiled(
+                        val.as_deref().unwrap_or_default(),
+                        &compiled,
+                        rep,
+                        *mode,
+                    ));
+                }
             }
             ParamOp::Slice { offset, length } => {
                 return self.try_expand_slice_sync(name, offset, length.as_ref(), out);
@@ -835,11 +1089,8 @@ impl Ctx<'_> {
             match seg {
                 Seg::Lit { text, .. } => out.push_str(text),
                 Seg::Tilde(user) => out.push_str(&self.tilde(user.as_deref())),
-                Seg::Param {
-                    param: Param { name, op },
-                    ..
-                } => {
-                    if let Err(e) = self.try_expand_param_sync(name, op, &mut out)? {
+                Seg::Param { param, .. } => {
+                    if let Err(e) = self.try_expand_param_sync(param, &mut out)? {
                         return Some(Err(e));
                     }
                 }
@@ -920,16 +1171,26 @@ impl Ctx<'_> {
             (None, Some(h)) => h,
             (None, None) => "~".into(),
             (Some(u), home) => {
-                if self.state.var("USER") == Some(u) {
-                    if let Some(h) = home {
-                        return h;
-                    }
+                if self.state.var("USER") == Some(u)
+                    && let Some(h) = home
+                {
+                    return h;
                 }
-                home.and_then(|h| {
-                    let cand = std::path::Path::new(&h).parent()?.join(u);
-                    cand.is_dir().then(|| cand.display().to_string())
-                })
-                .unwrap_or_else(|| format!("~{u}"))
+                if let Some(cand) = home
+                    .as_deref()
+                    .and_then(|h| Path::new(h).parent().map(|p| p.join(u)))
+                    && cand.is_dir()
+                {
+                    return cand.display().to_string();
+                }
+                let users_dir = Path::new("/Users").join(u);
+                if users_dir.is_dir() {
+                    return users_dir.display().to_string();
+                }
+                if let Some(passwd_home) = lookup_passwd_home(u) {
+                    return passwd_home;
+                }
+                format!("~{u}")
             }
         }
     }
@@ -945,31 +1206,10 @@ impl Ctx<'_> {
                     Ok(v) => Ok(v.to_string()),
                     Err(e) => Err(e),
                 },
-                Seg::ProcIn(body) => Ok(self.proc_in(body).await?),
-                Seg::ProcOut(body) => Ok(self.proc_out(body)?),
+                Seg::ProcIn(body) => Ok(self.spawn_proc_in(body)?),
+                Seg::ProcOut(body) => Ok(self.prepare_proc_out(body)?),
             })
         })
-    }
-
-    async fn proc_in(&mut self, body: &List) -> Result<String> {
-        let tmp = tempfile::Builder::new().prefix("xsh-").tempfile()?;
-        let path = tmp.path().to_path_buf();
-        let file = std::sync::Arc::new(tmp.as_file().try_clone()?);
-        self.temps.push(tmp);
-        let io = crate::exec::Io {
-            out: crate::exec::Sink::File(file),
-            ..crate::exec::Io::default()
-        };
-        self.subshell(body, &io).await?;
-        Ok(path.display().to_string())
-    }
-
-    fn proc_out(&mut self, body: &List) -> Result<String> {
-        let tmp = tempfile::Builder::new().prefix("xsh-").tempfile()?;
-        let path = tmp.path().to_path_buf();
-        self.temps.push(tmp);
-        self.after.push((body.clone(), path.clone()));
-        Ok(path.display().to_string())
     }
 
     #[allow(
@@ -979,13 +1219,62 @@ impl Ctx<'_> {
     )]
     async fn param(&mut self, p: &Param) -> Result<Exp<String>> {
         let name = p.name.as_str();
-        let (is_set, is_empty) = {
-            let val = match name {
-                "@" | "*" if self.state.positional().is_empty() => None,
-                _ => self.state.lookup_cow(name),
-            };
-            (val.is_some(), val.as_deref().is_none_or(str::is_empty))
+        if p.keys {
+            return Ok(Ok(self.state.array_keys(name).join(" ")));
+        }
+        if let Some(sub_word) = &p.subscript {
+            if sub_word.plain().is_some_and(|s| s == "@" || s == "*") {
+                if matches!(p.op, ParamOp::Length) {
+                    let count = self.state.array_elements(name).map_or(0, |v| v.len());
+                    return Ok(Ok(count.to_string()));
+                }
+                let list = match self.expand_array_all(p).await? {
+                    Ok(l) => l,
+                    Err(e) => return Ok(Err(e)),
+                };
+                return Ok(Ok(list.join(" ")));
+            }
+            let (resolved, key_desc) =
+                if matches!(self.state.array(name), Some(ArrayKind::Assoc(_))) {
+                    let key = match self.expand_single(sub_word).await? {
+                        Ok(k) => k,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    let val = self.state.get_assoc_elem(name, &key);
+                    (val, Some(key))
+                } else {
+                    let idx = match self.arith_word(sub_word).await? {
+                        Ok(n) => n,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    let val = self.state.get_indexed_elem(name, idx);
+                    (val, Some(idx.to_string()))
+                };
+            return self
+                .apply_param_op(name, p, resolved, key_desc.as_deref())
+                .await;
+        }
+        let resolved = match name {
+            "@" | "*" if self.state.positional().is_empty() => None,
+            _ => self.state.lookup(name),
         };
+        self.apply_param_op(name, p, resolved, None).await
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        clippy::many_single_char_names,
+        reason = "one arm per ${} operator"
+    )]
+    async fn apply_param_op(
+        &mut self,
+        name: &str,
+        p: &Param,
+        resolved: Option<String>,
+        subscript_key: Option<&str>,
+    ) -> Result<Exp<String>> {
+        let is_set = resolved.is_some();
+        let is_empty = resolved.as_deref().is_none_or(str::is_empty);
         let unset = |colon: bool| !is_set || (colon && is_empty);
         let strict = !matches!(
             p.op,
@@ -997,23 +1286,16 @@ impl Ctx<'_> {
         if strict && !is_set && self.state.options().nounset && name != "@" && name != "*" {
             return Ok(Err(format!("xsh: {name}: unbound variable")));
         }
-        let get_owned = |state: &crate::state::ShellState| -> String {
-            match name {
-                "@" | "*" if state.positional().is_empty() => String::new(),
-                _ => state.lookup(name).unwrap_or_default(),
-            }
-        };
+        let cur = resolved.unwrap_or_default();
         Ok(Ok(match &p.op {
-            ParamOp::Plain => get_owned(self.state),
+            ParamOp::Plain => cur,
             ParamOp::Length => {
-                if name == "@" || name == "*" {
+                if subscript_key.is_none() && (name == "@" || name == "*") {
                     self.state.positional().len().to_string()
+                } else if cur.is_ascii() {
+                    cur.len().to_string()
                 } else {
-                    match self.state.lookup_cow(name) {
-                        Some(v) if v.is_ascii() => v.len().to_string(),
-                        Some(v) => v.chars().count().to_string(),
-                        None => "0".to_owned(),
-                    }
+                    cur.chars().count().to_string()
                 }
             }
             ParamOp::Default { colon, word } => {
@@ -1023,7 +1305,7 @@ impl Ctx<'_> {
                         Err(e) => return Ok(Err(e)),
                     }
                 } else {
-                    get_owned(self.state)
+                    cur
                 }
             }
             ParamOp::Assign { colon, word } => {
@@ -1038,10 +1320,18 @@ impl Ctx<'_> {
                     if self.state.is_readonly(name) {
                         return Ok(Err(format!("xsh: {name}: readonly variable")));
                     }
-                    self.state.set_var_str(name, &s);
+                    if let Some(key) = subscript_key {
+                        if matches!(self.state.array(name), Some(ArrayKind::Assoc(_))) {
+                            self.state.set_assoc_elem(name, key.to_owned(), s.clone());
+                        } else if let Ok(idx) = key.parse::<usize>() {
+                            self.state.set_indexed_elem(name, idx, s.clone());
+                        }
+                    } else {
+                        self.state.set_var_str(name, &s);
+                    }
                     s
                 } else {
-                    get_owned(self.state)
+                    cur
                 }
             }
             ParamOp::Alt { colon, word } => {
@@ -1057,29 +1347,25 @@ impl Ctx<'_> {
             ParamOp::Error { colon, word } => {
                 if unset(*colon) {
                     let msg = match self.expand_single(word).await? {
-                        Ok(s) => s,
+                        Ok(s) if !s.is_empty() => s,
+                        Ok(_) => "parameter null or not set".to_owned(),
                         Err(e) => return Ok(Err(e)),
-                    };
-                    let msg = if msg.is_empty() {
-                        "parameter null or not set".to_owned()
-                    } else {
-                        msg
                     };
                     return Ok(Err(format!("xsh: {name}: {msg}")));
                 }
-                get_owned(self.state)
+                cur
             }
             ParamOp::Prefix { longest, pattern } => match self.expand_pattern(pattern).await? {
                 Ok(pat) => {
-                    let v = self.state.lookup_cow(name);
-                    remove_prefix(v.as_deref().unwrap_or_default(), &pat, *longest)
+                    let compiled = self.compiled_glob(&pat);
+                    remove_prefix_compiled(&cur, &compiled, *longest)
                 }
                 Err(e) => return Ok(Err(e)),
             },
             ParamOp::Suffix { longest, pattern } => match self.expand_pattern(pattern).await? {
                 Ok(pat) => {
-                    let v = self.state.lookup_cow(name);
-                    remove_suffix(v.as_deref().unwrap_or_default(), &pat, *longest)
+                    let compiled = self.compiled_glob(&pat);
+                    remove_suffix_compiled(&cur, &compiled, *longest)
                 }
                 Err(e) => return Ok(Err(e)),
             },
@@ -1096,8 +1382,12 @@ impl Ctx<'_> {
                     Ok(w) => w,
                     Err(e) => return Ok(Err(e)),
                 };
-                let v = self.state.lookup_cow(name);
-                replace(v.as_deref().unwrap_or_default(), &pat, &with, *mode)
+                if pat.is_empty() {
+                    cur
+                } else {
+                    let compiled = self.compiled_glob(&pat);
+                    replace_compiled(&cur, &compiled, &with, *mode)
+                }
             }
             ParamOp::Slice { offset, length } => {
                 let off = match self.arith_word(offset).await? {
@@ -1111,81 +1401,13 @@ impl Ctx<'_> {
                         Err(e) => return Ok(Err(e)),
                     },
                 };
-                let v = self.state.lookup_cow(name);
-                let v = v.as_deref().unwrap_or_default();
-                if v.is_ascii() {
-                    let len = i64::try_from(v.len()).unwrap_or(i64::MAX);
-                    let start = if off < 0 {
-                        len.saturating_add(off).max(0)
-                    } else {
-                        off.min(len)
-                    };
-                    let end = match len_arg {
-                        None => len,
-                        Some(n) if n < 0 => {
-                            let e = len.saturating_add(n);
-                            if e < start {
-                                return Ok(Err(format!("xsh: {name}: substring expression < 0")));
-                            }
-                            e
-                        }
-                        Some(n) => start.saturating_add(n).min(len),
-                    };
-                    let (s, e) = (
-                        usize::try_from(start).unwrap_or(0),
-                        usize::try_from(end).unwrap_or(0),
-                    );
-                    v.get(s..e.max(s)).unwrap_or_default().to_owned()
-                } else {
-                    let chars: Vec<char> = v.chars().collect();
-                    let len = i64::try_from(chars.len()).unwrap_or(i64::MAX);
-                    let start = if off < 0 {
-                        len.saturating_add(off).max(0)
-                    } else {
-                        off.min(len)
-                    };
-                    let end = match len_arg {
-                        None => len,
-                        Some(n) if n < 0 => {
-                            let e = len.saturating_add(n);
-                            if e < start {
-                                return Ok(Err(format!("xsh: {name}: substring expression < 0")));
-                            }
-                            e
-                        }
-                        Some(n) => start.saturating_add(n).min(len),
-                    };
-                    let (s, e) = (
-                        usize::try_from(start).unwrap_or(0),
-                        usize::try_from(end).unwrap_or(0),
-                    );
-                    chars.get(s..e.max(s)).unwrap_or_default().iter().collect()
+                match slice_string(name, &cur, off, len_arg) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(Err(e)),
                 }
             }
-            ParamOp::Upper { all } => {
-                let v = self.state.lookup_cow(name);
-                let v = v.as_deref().unwrap_or_default();
-                if *all {
-                    v.to_uppercase()
-                } else {
-                    let mut c = v.chars();
-                    c.next()
-                        .map(|f| f.to_uppercase().chain(c).collect())
-                        .unwrap_or_default()
-                }
-            }
-            ParamOp::Lower { all } => {
-                let v = self.state.lookup_cow(name);
-                let v = v.as_deref().unwrap_or_default();
-                if *all {
-                    v.to_lowercase()
-                } else {
-                    let mut c = v.chars();
-                    c.next()
-                        .map(|f| f.to_lowercase().chain(c).collect())
-                        .unwrap_or_default()
-                }
-            }
+            ParamOp::Upper { all } => case_upper(&cur, *all),
+            ParamOp::Lower { all } => case_lower(&cur, *all),
         }))
     }
 

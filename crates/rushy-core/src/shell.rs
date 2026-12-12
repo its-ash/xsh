@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use crate::exec::{Ctl, Ctx, Io};
+use crate::builtins::signal_name;
+use crate::exec::{Ctl, Ctx};
 use crate::jobs::{JobInfo, JobTable};
 use crate::state::ShellState;
 use crate::{Error, Result, parser};
@@ -64,8 +65,8 @@ impl Shell {
     /// # Errors
     ///
     /// Returns [`Error::Incomplete`] when more input is needed, [`Error::Parse`]
-    /// on syntax errors (and sets `$?` to 2), and [`Error::Io`] if waiting on a
-    /// process or writing output fails.
+    /// or [`Error::ParseAt`] on syntax errors (and sets `$?` to 2), and
+    /// [`Error::Io`] if waiting on a process or writing output fails.
     pub async fn run_line(&mut self, line: &str) -> Result<Flow> {
         let list = match parser::parse_program(line, self.state.aliases()) {
             Ok(p) => p,
@@ -83,11 +84,19 @@ impl Shell {
         if self.state.options().noexec {
             return Ok(Flow::Continue);
         }
+        let io = self.state.persistent_io().clone();
         let ctl = {
-            let mut ctx = Ctx::new(&mut self.state, &mut self.jobs, text.to_owned());
-            ctx.run_list(&list, &Io::default()).await?
+            let mut ctx = Ctx::new(&mut self.state, &mut self.jobs, text.to_owned()).with_root_io();
+            ctx.run_list(&list, &io).await?
         };
         if let Ctl::Exit(code) = ctl {
+            self.state.set_last_status(code);
+            self.run_exit_trap().await?;
+            return Ok(Flow::Exit(code));
+        }
+        if ctl == Ctl::Abort && self.state.options().errexit {
+            let code = self.state.last_status();
+            let code = if code == 0 { 1 } else { code };
             self.state.set_last_status(code);
             self.run_exit_trap().await?;
             return Ok(Flow::Exit(code));
@@ -113,10 +122,11 @@ impl Shell {
             parser::parse_program(text, self.state.aliases())?;
             return Ok(Flow::Continue);
         }
+        let io = self.state.persistent_io().clone();
         let ctl = {
-            let mut ctx = Ctx::new(&mut self.state, &mut self.jobs, String::new());
+            let mut ctx = Ctx::new(&mut self.state, &mut self.jobs, String::new()).with_root_io();
             ctx.top = false;
-            ctx.run_script(text, &Io::default()).await?
+            ctx.run_script(text, &io).await?
         };
         if let Ctl::Exit(code) = ctl {
             self.state.set_last_status(code);
@@ -159,13 +169,69 @@ impl Shell {
         Ok(true)
     }
 
+    /// Canonicalizes `sig` (such as `"SIGINT"`, `"INT"`, `"TERM"`, `"HUP"`, or
+    /// `"2"`) and runs any installed trap for it. Returns `false` if no trap is
+    /// set or `sig` is unrecognized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if writing output fails.
+    pub async fn run_signal_trap(&mut self, sig: &str) -> Result<bool> {
+        let Some(canon) = signal_name(sig) else {
+            return Ok(false);
+        };
+        self.run_trap(&canon).await
+    }
+
+    /// Sends `SIGHUP` (and `SIGCONT` to stopped jobs) to every active
+    /// background job that has not been exempted with `disown -h`. Call this
+    /// when an interactive shell exits.
+    pub fn hangup_jobs(&mut self) {
+        self.jobs.hangup_all();
+    }
+
+    /// Runs a shell hook (such as `precmd`, `preexec`, or `chpwd`): invokes
+    /// the function `name` (if defined) and every function listed in
+    /// `{name}_functions`, preserving `$?`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if writing output fails.
+    pub async fn run_hook(&mut self, name: &str, args: &[&str]) -> Result<()> {
+        let io = self.state.persistent_io().clone();
+        let mut ctx = Ctx::new(&mut self.state, &mut self.jobs, String::new());
+        ctx.top = false;
+        ctx.run_hook(name, args, &io).await
+    }
+
+    /// Runs the `precmd` hook (`precmd` and `precmd_functions`) before drawing
+    /// the next prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if writing output fails.
+    pub async fn run_precmd(&mut self) -> Result<()> {
+        self.run_hook("precmd", &[]).await
+    }
+
+    /// Runs the `preexec` hook (`preexec` and `preexec_functions`) with the
+    /// command line about to be executed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] if writing output fails.
+    pub async fn run_preexec(&mut self, cmd: &str) -> Result<()> {
+        self.run_hook("preexec", &[cmd]).await
+    }
+
     async fn run_trap_text(&mut self, cmd: &str) -> Result<()> {
         if cmd.is_empty() {
             return Ok(());
         }
+        let io = self.state.persistent_io().clone();
         let mut ctx = Ctx::new(&mut self.state, &mut self.jobs, cmd.to_owned());
         ctx.top = false;
-        ctx.run_text(cmd, &Io::default()).await?;
+        ctx.run_text(cmd, &io).await?;
         Ok(())
     }
 
@@ -187,6 +253,12 @@ impl Shell {
         self.jobs.reap()
     }
 
+    /// Snapshot of all current background and stopped jobs.
+    #[must_use]
+    pub fn jobs(&mut self) -> Vec<JobInfo> {
+        self.jobs.list()
+    }
+
     /// Shell state.
     #[must_use]
     pub fn state(&self) -> &ShellState {
@@ -205,10 +277,22 @@ impl Shell {
         self.state.last_status()
     }
 
+    /// Name of the most recent command that failed with exit status 127
+    /// (command not found), even inside a pipeline.
+    #[must_use]
+    pub fn last_not_found(&self) -> Option<&str> {
+        self.state.last_not_found()
+    }
+
     /// The most recent command that failed, until the next command succeeds.
     #[must_use]
     pub fn last_failure(&self) -> Option<LastRun> {
         self.failure.clone()
+    }
+
+    /// Replaces the remembered failing command (used around bundle hooks).
+    pub fn set_last_failure(&mut self, failure: Option<LastRun>) {
+        self.failure = failure;
     }
 
     /// Records a command that ran outside the executor (such as `bundle` or

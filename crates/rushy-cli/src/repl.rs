@@ -2,40 +2,38 @@
 //! `Ctrl-R` fuzzy history, `Ctrl-K` palette, and the AI key bindings.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result};
 use nu_ansi_term::Style;
-use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::cursor::MoveUp;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
-use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, size,
-};
-use ratatui::{Terminal, TerminalOptions, Viewport};
+use ratatui::crossterm::terminal::{disable_raw_mode, size};
 use reedline::{
     ColumnarMenu, Completer, CompletionResult, EditCommand, Emacs, FileBackedHistory, Highlighter,
-    Hinter, History, HistoryItem, KeyCode, KeyModifiers, MenuBuilder, Prompt, PromptEditMode,
-    PromptHistorySearch, PromptViMode, Reedline, ReedlineEvent, ReedlineMenu, SearchQuery, Signal,
-    Span, StyledText, Suggestion, ValidationResult, Validator, Vi, default_emacs_keybindings,
-    default_vi_insert_keybindings, default_vi_normal_keybindings, default_vi_visual_keybindings,
+    Hinter, History, HistoryItem, KeyCode, KeyModifiers, MenuBuilder, Osc133Markers, Prompt,
+    PromptEditMode, PromptHistorySearch, PromptViMode, Reedline, ReedlineEvent, ReedlineMenu,
+    SearchQuery, Signal, Span, StyledText, Suggestion, ValidationResult, Validator, Vi,
+    default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
+    default_vi_visual_keybindings,
 };
 use rushy_core::parser;
 use rushy_core::{Flow, JobState};
-use rushy_tui::palette::{Action, Item, Kind};
+use rushy_tui::palette::{Item, Kind, PaletteOutcome};
 use rushy_tui::{
-    ConfigWatcher, Palette, PromptInput, RenderOpts, Values, plain, render_prompt, segment_values,
-    to_ansi,
+    ConfigWatcher, Palette, PromptInput, RenderOpts, Values, plain, render_prompt,
+    run_palette_action, segment_values_with_path, to_ansi,
 };
+use tokio::sync::mpsc;
 
 use crate::app::{App, CompData, display_path};
 use crate::cmds::{self, Choice};
 use crate::exec::execute as run_line;
 use crate::highlight;
+use crate::look::{self, Look};
 use crate::man::ManCache;
 use crate::term;
 
@@ -44,16 +42,75 @@ const PALETTE: &str = "xsh:palette";
 const AI_SUGGEST: &str = "xsh:ai-suggest";
 const AI_AGENT: &str = "xsh:ai-agent";
 const AI_AUTOPILOT: &str = "xsh:ai-autopilot";
+const AI_FIX: &str = "xsh:ai-fix";
 const MENU: &str = "completion_menu";
 const MAX_SUGGESTIONS: usize = 200;
 
+/// Short-TTL directory listing cache so keystroke hints and syntax highlighting
+/// do not invoke `read_dir` + per-entry `stat()` on every keystroke.
+struct CachedDir {
+    mtime: Option<SystemTime>,
+    cached_at: Instant,
+    entries: Arc<Vec<(String, bool)>>,
+}
+
+const DIR_CACHE_TTL: Duration = Duration::from_millis(500);
+const DIR_CACHE_MAX: usize = 32;
+
+static DIR_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedDir>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_dir_entries(root: &Path) -> Option<Arc<Vec<(String, bool)>>> {
+    let mtime = std::fs::metadata(root).ok().and_then(|m| m.modified().ok());
+    if let Ok(guard) = DIR_CACHE.lock()
+        && let Some(hit) = guard.get(root)
+        && hit.cached_at.elapsed() < DIR_CACHE_TTL
+        && hit.mtime == mtime
+    {
+        return Some(Arc::clone(&hit.entries));
+    }
+    let rd = std::fs::read_dir(root).ok()?;
+    let mut all: Vec<(String, bool)> = rd
+        .flatten()
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let is_dir = e
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() || (ft.is_symlink() && e.path().is_dir()));
+            (name, is_dir)
+        })
+        .collect();
+    all.sort();
+    let entries = Arc::new(all);
+    if let Ok(mut guard) = DIR_CACHE.lock() {
+        if guard.len() >= DIR_CACHE_MAX {
+            guard.clear();
+        }
+        guard.insert(
+            root.to_path_buf(),
+            CachedDir {
+                mtime,
+                cached_at: Instant::now(),
+                entries: Arc::clone(&entries),
+            },
+        );
+    }
+    Some(entries)
+}
+
 /// Complete when the parser needs no more input: an unclosed quote or a
 /// trailing `\` makes the editor start a new line instead of submitting.
-struct ShellValidator;
+struct ShellValidator {
+    data: Arc<RwLock<CompData>>,
+}
 
 impl Validator for ShellValidator {
     fn validate(&self, line: &str) -> ValidationResult {
-        match parser::parse(line, &BTreeMap::new()) {
+        let aliases = self
+            .data
+            .read()
+            .map_or_else(|_| BTreeMap::new(), |d| d.aliases.clone());
+        match parser::parse_program(line, &aliases) {
             Err(rushy_core::Error::Incomplete) => ValidationResult::Incomplete,
             _ => ValidationResult::Complete,
         }
@@ -66,6 +123,17 @@ const BREAK: &[char] = &['|', '&', ';', '<', '>', '(', ')'];
 /// Whether `word` is one of `|`, `&&`, `;`, or `>>`.
 fn is_operator(word: &str) -> bool {
     !word.is_empty() && word.chars().all(|c| "|&;<>".contains(c))
+}
+
+/// Whether `word` is a redirection operator (its following word is a file/fd
+/// target, NOT a command name).
+fn is_redirect_op(word: &str) -> bool {
+    let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    matches!(
+        rest,
+        "<" | ">" | ">>" | "<>" | ">|" | "&>" | "&>>" | "<<" | "<<-" | "<<<" | ">&" | "<&"
+    ) || rest.starts_with(">&")
+        || rest.starts_with("<&")
 }
 
 /// Whether `word` sets a variable, as in `FOO=bar cmd`.
@@ -178,6 +246,16 @@ fn suggestion(value: String, span: Span) -> Suggestion {
     Suggestion {
         value,
         span,
+        append_whitespace: true,
+        ..Suggestion::default()
+    }
+}
+
+fn suggestion_raw(value: String, span: Span, append_whitespace: bool) -> Suggestion {
+    Suggestion {
+        value,
+        span,
+        append_whitespace,
         ..Suggestion::default()
     }
 }
@@ -234,16 +312,13 @@ impl<'a> DirEntries<'a> {
             _ if dir.is_empty() => data.cwd.clone(),
             _ => data.cwd.join(dir),
         };
-        let entries = std::fs::read_dir(&root).ok()?;
+        let cached = cached_dir_entries(&root)?;
         let show_hidden = base.starts_with('.');
-        let mut all: Vec<(String, bool)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                (!name.starts_with('.') || show_hidden).then(|| (name, e.path().is_dir()))
-            })
+        let all: Vec<(String, bool)> = cached
+            .iter()
+            .filter(|(name, _)| !name.starts_with('.') || show_hidden)
+            .cloned()
             .collect();
-        all.sort();
         Some(Self { dir, base, all })
     }
 
@@ -259,7 +334,8 @@ impl<'a> DirEntries<'a> {
             .take(MAX_SUGGESTIONS)
             .map(|(name, is_dir)| {
                 let value = format!("{}{name}{}", self.dir, if is_dir { "/" } else { "" });
-                suggestion(if quoted { value } else { escape(&value) }, span)
+                let text = if quoted { value } else { escape(&value) };
+                suggestion_raw(text, span, !is_dir && !quoted)
             })
             .collect()
     }
@@ -310,6 +386,10 @@ fn context_matches(
     prefix: &str,
     fuzzy: bool,
 ) -> Option<Vec<String>> {
+    // After `--`, the user is completing file paths (e.g. `git checkout -- file`).
+    if args.iter().skip(1).any(|a| a.as_str() == "--") {
+        return None;
+    }
     let cmd = args.first()?.as_str();
     let sub = args.get(1).map(|s| s.as_str());
     let list = match (cmd, sub) {
@@ -326,6 +406,8 @@ fn context_matches(
         ("config", Some("get" | "set" | "unset")) if args.len() == 2 => {
             rushy_config::keys().unwrap_or_default()
         }
+        ("theme", _) if args.len() == 1 => data.themes.clone(),
+        ("bundle", Some("remove" | "info" | "update")) if args.len() == 2 => data.bundles.clone(),
         ("unset" | "export", _) => data.vars.clone(),
         _ => return None,
     };
@@ -342,6 +424,7 @@ const AI_MODES: &[(&str, &str)] = &[
         "agent",
         "xsh agent: works towards a goal, one approved command at a time",
     ),
+    ("chat", "interactive multi-turn AI chat"),
     (
         "claude",
         "Claude Code as the agent, with only the xsh tools",
@@ -548,29 +631,39 @@ fn resolve_git_dir(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Local branch names of the git repository that holds `cwd`.
+/// Local branches, remote branches, and tags of the git repository holding `cwd`.
 fn git_branches(cwd: &std::path::Path) -> Vec<String> {
     let Some(git) = resolve_git_dir(cwd) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    let heads = git.join("refs/heads");
-    let mut stack = vec![heads.clone()];
-    while let Some(dir) = stack.pop() {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if let Ok(rel) = p.strip_prefix(&heads) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
+    for subdir in ["refs/heads", "refs/remotes", "refs/tags"] {
+        let base = git.join(subdir);
+        let mut stack = vec![base.clone()];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(rel) = p.strip_prefix(&base) {
+                    let name = rel.to_string_lossy().replace('\\', "/");
+                    if !(subdir == "refs/remotes" && name.ends_with("/HEAD")) {
+                        out.push(name);
+                    }
+                }
             }
         }
     }
     if let Ok(text) = std::fs::read_to_string(git.join("packed-refs")) {
-        out.extend(
-            text.lines()
-                .filter_map(|l| l.split_once(" refs/heads/").map(|(_, b)| b.to_owned())),
-        );
+        for line in text.lines() {
+            for prefix in [" refs/heads/", " refs/remotes/", " refs/tags/"] {
+                if let Some((_, b)) = line.split_once(prefix)
+                    && !(prefix == " refs/remotes/" && b.ends_with("/HEAD"))
+                {
+                    out.push(b.to_owned());
+                }
+            }
+        }
     }
     out.sort();
     out.dedup();
@@ -940,8 +1033,87 @@ fn stage_ends_or_redirs(tail: &str) -> bool {
     rest.len() < tail.len() && rest.starts_with(['<', '>'])
 }
 
-/// Colors the line: commands (known, built-in, or unknown), keywords, flags,
-/// strings, variables, operators, comments, and existing paths.
+/// Whether a token starting with `'` or `"` (or `$'` / `$"`) has an unclosed quote.
+fn has_unclosed_quote(tok: &str) -> bool {
+    let mut chars = tok.chars().peekable();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let q = match first {
+        '\'' | '"' => first,
+        '$' => match chars.peek().copied() {
+            Some(c @ ('\'' | '"')) => {
+                let _ = chars.next();
+                c
+            }
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let mut closed = false;
+    while let Some(c) = chars.next() {
+        if q == '"' && c == '\\' {
+            let _ = chars.next();
+            continue;
+        }
+        if c == q {
+            closed = true;
+            break;
+        }
+    }
+    !closed
+}
+
+/// Pushes a double-quoted token with embedded `$VAR` / `${VAR}` highlighted.
+fn push_double_quoted(out: &mut StyledText, tok: &str, str_style: Style, var_style: Style) {
+    if var_style == Style::new() || !tok.contains('$') {
+        out.push((str_style, tok.to_owned()));
+        return;
+    }
+    let bytes = tok.as_bytes();
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            let var_end = if next == b'{' {
+                tok[i + 2..].find('}').map(|off| i + 2 + off + 1)
+            } else if next.is_ascii_alphabetic() || next == b'_' {
+                let mut j = i + 2;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                Some(j)
+            } else if matches!(next, b'?' | b'$' | b'#' | b'@' | b'*' | b'!' | b'-')
+                || next.is_ascii_digit()
+            {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(end) = var_end {
+                if seg_start < i {
+                    out.push((str_style, tok[seg_start..i].to_owned()));
+                }
+                out.push((var_style, tok[i..end].to_owned()));
+                i = end;
+                seg_start = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if seg_start < tok.len() {
+        out.push((str_style, tok[seg_start..].to_owned()));
+    }
+}
+
+/// Colors the line: commands (known, built-in, or unknown), keywords,
+/// subcommands, flags, strings, variables, operators, comments, and existing paths.
 struct ShellHighlighter {
     data: Arc<RwLock<CompData>>,
     home: Option<String>,
@@ -953,32 +1125,53 @@ impl ShellHighlighter {
             let p = data.cwd.join(cmd);
             return p.is_file() || p.is_dir();
         }
+        if !data.known_commands.is_empty() {
+            return data.known_commands.contains(cmd);
+        }
         data.commands
             .iter()
             .chain(&data.path_commands)
             .any(|c| c == cmd)
     }
 
-    fn is_path(&self, data: &CompData, word: &str) -> bool {
+    fn path_exists_cached(&self, data: &CompData, word: &str, dirs_only: bool) -> bool {
         if word.is_empty() {
             return false;
+        }
+        let trimmed = word.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return word == "/";
+        }
+        // Simple single-segment entry in `cwd` hits the shared 500ms directory cache.
+        if !trimmed.contains('/')
+            && !trimmed.starts_with('~')
+            && let Some(entries) = cached_dir_entries(&data.cwd)
+        {
+            return entries
+                .binary_search_by(|(n, _)| n.as_str().cmp(trimmed))
+                .ok()
+                .is_some_and(|idx| !dirs_only || entries[idx].1);
         }
         let p = match (word.strip_prefix('~'), &self.home) {
             (Some(rest), Some(h)) => std::path::Path::new(h).join(rest.trim_start_matches('/')),
             _ => data.cwd.join(word),
         };
-        p.exists()
+        if dirs_only { p.is_dir() } else { p.exists() }
     }
 
     fn arg_style(&self, data: &CompData, tok: &str) -> Style {
         let c = &data.colors;
         if tok.starts_with('-') {
             c.flag
-        } else if tok.starts_with(['\'', '"']) {
-            c.string
+        } else if tok.starts_with(['\'', '"']) || tok.starts_with("$'") || tok.starts_with("$\"") {
+            if has_unclosed_quote(tok) && c.unclosed != Style::new() {
+                c.unclosed
+            } else {
+                c.string
+            }
         } else if tok.starts_with('$') {
             c.var
-        } else if self.is_path(data, tok) {
+        } else if self.path_exists_cached(data, tok, false) {
             c.path
         } else {
             Style::new()
@@ -987,6 +1180,10 @@ impl ShellHighlighter {
 }
 
 impl Highlighter for ShellHighlighter {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "stateful token-by-token shell highlighter"
+    )]
     fn highlight(&self, line: &str, _cursor: usize) -> StyledText {
         let mut out = StyledText::new();
         let Ok(data) = self.data.read() else {
@@ -997,6 +1194,9 @@ impl Highlighter for ShellHighlighter {
         let mut cmd_next = true;
         let mut after_pipe = false;
         let mut name_next = false;
+        let mut redir_target = false;
+        let mut cur_cmd: Option<&str> = None;
+        let mut arg_index = 0usize;
         let mut at_start = true;
         let mut rest = line;
         while !rest.is_empty() {
@@ -1013,55 +1213,96 @@ impl Highlighter for ShellHighlighter {
                 .find(|&n| rest.is_char_boundary(n))
                 .unwrap_or(rest.len());
             let tok = &rest[..len];
-            let mut style = Style::new();
-            if ws == 0 {
-                at_start = false;
-                if is_operator(tok) || tok == "(" || tok == ")" {
-                    style = c.operator;
-                    after_pipe = matches!(tok, "|" | "|&");
-                    cmd_next = tok != ")";
-                } else if name_next {
-                    // The loop variable of `for NAME` or the word of `case WORD`.
-                    name_next = false;
+            if ws > 0 {
+                at_start = true;
+                out.push((Style::new(), tok.to_owned()));
+                rest = &rest[len..];
+                continue;
+            }
+            at_start = false;
+            if is_redirect_op(tok) {
+                out.push((c.operator, tok.to_owned()));
+                redir_target = true;
+                after_pipe = false;
+                rest = &rest[len..];
+                continue;
+            }
+            if is_operator(tok) || tok == "(" || tok == ")" {
+                out.push((c.operator, tok.to_owned()));
+                after_pipe = matches!(tok, "|" | "|&");
+                cmd_next = tok != ")";
+                redir_target = false;
+                cur_cmd = None;
+                arg_index = 0;
+                rest = &rest[len..];
+                continue;
+            }
+            if redir_target {
+                redir_target = false;
+                let style = self.arg_style(&data, tok);
+                out.push((style, tok.to_owned()));
+                rest = &rest[len..];
+                continue;
+            }
+            let style = if name_next {
+                // The loop variable of `for NAME` or the word of `case WORD`.
+                name_next = false;
+                cmd_next = false;
+                after_pipe = false;
+                c.var
+            } else if !cmd_next && matches!(tok, "in" | "do" | "]]") {
+                cmd_next = tok == "do";
+                after_pipe = false;
+                c.keyword
+            } else if cmd_next {
+                let tail = rest[len..].trim_start();
+                if after_pipe && is_quoted_string_tok(tok) && stage_ends_or_redirs(tail) {
                     cmd_next = false;
                     after_pipe = false;
-                    style = c.var;
-                } else if !cmd_next && matches!(tok, "in" | "do") {
-                    style = c.keyword;
-                    cmd_next = tok == "do";
-                    after_pipe = false;
-                } else if cmd_next {
-                    let tail = rest[len..].trim_start();
-                    if after_pipe && is_quoted_string_tok(tok) && stage_ends_or_redirs(tail) {
-                        cmd_next = false;
-                        after_pipe = false;
-                        style = c.string;
-                    } else if highlight::is_keyword(tok) {
-                        after_pipe = false;
-                        style = c.keyword;
-                        name_next = matches!(tok, "for" | "case" | "select");
-                    } else if is_assignment(tok) {
-                        after_pipe = false;
-                        style = c.var;
+                    if has_unclosed_quote(tok) && c.unclosed != Style::new() {
+                        c.unclosed
                     } else {
-                        cmd_next = false;
-                        after_pipe = false;
-                        style = if data.builtins.contains(tok) {
-                            c.builtin
-                        } else if Self::known(&data, tok) {
-                            c.command
-                        } else if data.cwd.join(tok).is_dir() {
-                            c.path
-                        } else {
-                            c.unknown
-                        };
+                        c.string
                     }
+                } else if highlight::is_keyword(tok) {
+                    after_pipe = false;
+                    name_next = matches!(tok, "for" | "case" | "select");
+                    c.keyword
+                } else if is_assignment(tok) {
+                    after_pipe = false;
+                    c.var
                 } else {
-                    style = self.arg_style(&data, tok);
+                    cmd_next = false;
+                    after_pipe = false;
+                    cur_cmd = Some(tok);
+                    arg_index = 0;
+                    if data.builtins.contains(tok) {
+                        c.builtin
+                    } else if Self::known(&data, tok) {
+                        c.command
+                    } else if self.path_exists_cached(&data, tok, true) {
+                        c.path
+                    } else {
+                        c.unknown
+                    }
                 }
             } else {
-                at_start = true;
-            }
+                arg_index += 1;
+                if arg_index == 1
+                    && c.subcommand != Style::new()
+                    && cur_cmd
+                        .and_then(|cmd| data.subs.get(cmd))
+                        .is_some_and(|subs| subs.iter().any(|s| s == tok))
+                {
+                    c.subcommand
+                } else if tok.starts_with('"') && !has_unclosed_quote(tok) {
+                    push_double_quoted(&mut out, tok, c.string, c.var_in_string);
+                    rest = &rest[len..];
+                    continue;
+                } else {
+                    self.arg_style(&data, tok)
+                }
+            };
             out.push((style, tok.to_owned()));
             rest = &rest[len..];
         }
@@ -1070,13 +1311,17 @@ impl Highlighter for ShellHighlighter {
 }
 
 struct XshPrompt {
-    left: String,
+    left: Arc<RwLock<String>>,
     right: String,
 }
 
 impl Prompt for XshPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
-        Cow::Borrowed(&self.left)
+        let s = self
+            .left
+            .read()
+            .map_or_else(|_| "> ".to_owned(), |g| g.clone());
+        Cow::Owned(s)
     }
     fn render_prompt_right(&self) -> Cow<'_, str> {
         Cow::Borrowed(&self.right)
@@ -1108,6 +1353,42 @@ impl Prompt for XshPrompt {
     }
 }
 
+/// Compact transient prompt shown for previous commands when
+/// `ui.transient_prompt = true`.
+struct TransientPrompt {
+    glyph: String,
+}
+
+impl Prompt for TransientPrompt {
+    fn render_prompt_left(&self) -> Cow<'_, str> {
+        Cow::Borrowed(&self.glyph)
+    }
+    fn render_prompt_right(&self) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+    fn render_prompt_indicator(&self, _mode: PromptEditMode) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+    fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+    fn render_prompt_history_search_indicator(&self, _h: PromptHistorySearch) -> Cow<'_, str> {
+        Cow::Borrowed("")
+    }
+    fn get_prompt_color(&self) -> reedline::Color {
+        reedline::Color::Default
+    }
+    fn get_prompt_multiline_color(&self) -> reedline::Color {
+        reedline::Color::Default
+    }
+    fn get_indicator_color(&self) -> reedline::Color {
+        reedline::Color::Default
+    }
+    fn get_prompt_right_color(&self) -> reedline::Color {
+        reedline::Color::Default
+    }
+}
+
 /// Key bindings shared by the Emacs and Vi insert modes.
 fn custom_bindings() -> Vec<(KeyModifiers, KeyCode, ReedlineEvent)> {
     let host = |s: &str| ReedlineEvent::ExecuteHostCommand(s.into());
@@ -1120,6 +1401,16 @@ fn custom_bindings() -> Vec<(KeyModifiers, KeyCode, ReedlineEvent)> {
                 ReedlineEvent::MenuNext,
             ]),
         ),
+        (
+            KeyModifiers::SHIFT,
+            KeyCode::BackTab,
+            ReedlineEvent::MenuPrevious,
+        ),
+        (
+            KeyModifiers::NONE,
+            KeyCode::BackTab,
+            ReedlineEvent::MenuPrevious,
+        ),
         (KeyModifiers::CONTROL, KeyCode::Char('r'), host(SEARCH)),
         (KeyModifiers::CONTROL, KeyCode::Char('k'), host(PALETTE)),
         // Ctrl-Shift-Space needs the kitty keyboard protocol; Alt-G works everywhere.
@@ -1130,6 +1421,7 @@ fn custom_bindings() -> Vec<(KeyModifiers, KeyCode, ReedlineEvent)> {
         ),
         (KeyModifiers::ALT, KeyCode::Char('g'), host(AI_AGENT)),
         (KeyModifiers::ALT, KeyCode::Char('a'), host(AI_AUTOPILOT)),
+        (KeyModifiers::ALT, KeyCode::Char('x'), host(AI_FIX)),
         // Right and End accept the gray suggestion, also in Vi insert mode.
         (
             KeyModifiers::NONE,
@@ -1179,8 +1471,18 @@ fn editor(app: &App) -> Result<Reedline> {
     for cmd in app.recent_commands(cap) {
         let _ = history.save(HistoryItem::from_command_line(cmd));
     }
+    let color = !app.cfg.ui.no_color && !app.theme.plain;
+    let look = Look::from_theme_with_color(&app.theme, app.cfg.ui.screen_reader, color);
+    let menu_style = look.menu_text_style();
     // The default marker draws `| ` before the line while the menu is open.
-    let menu = ColumnarMenu::default().with_name(MENU).with_marker("");
+    let menu = ColumnarMenu::default()
+        .with_name(MENU)
+        .with_marker("")
+        .with_text_style(menu_style.text_style)
+        .with_selected_text_style(menu_style.selected_text_style)
+        .with_description_text_style(menu_style.description_style)
+        .with_match_text_style(menu_style.match_style)
+        .with_selected_match_text_style(menu_style.selected_match_style);
     let home = app.shell.state().home();
     let completer = ShellCompleter {
         data: Arc::clone(&app.comp),
@@ -1189,8 +1491,19 @@ fn editor(app: &App) -> Result<Reedline> {
     };
     let mut ed = Reedline::create()
         .use_kitty_keyboard_enhancement(true)
+        .use_bracketed_paste(true)
+        .with_ansi_colors(color)
         .with_history(Box::new(history))
-        .with_validator(Box::new(ShellValidator))
+        .with_history_exclusion_prefix(app.cfg.history.ignore_space.then(|| " ".to_owned()))
+        .with_semantic_markers(
+            app.cfg
+                .shell
+                .terminal_integration
+                .then(Osc133Markers::boxed),
+        )
+        .with_validator(Box::new(ShellValidator {
+            data: Arc::clone(&app.comp),
+        }))
         .with_highlighter(Box::new(ShellHighlighter {
             data: Arc::clone(&app.comp),
             home: home.clone(),
@@ -1199,15 +1512,26 @@ fn editor(app: &App) -> Result<Reedline> {
         .with_menu(ReedlineMenu::EngineCompleter(Box::new(menu)))
         .with_quick_completions(true)
         .with_partial_completions(true);
-    if app.cfg.shell.autosuggest {
-        let style = if app.cfg.ui.no_color {
-            Style::new().dimmed()
+    if app.cfg.ui.transient_prompt {
+        let raw = if app.cfg.ui.screen_reader {
+            "> "
         } else {
-            Style::new().fg(nu_ansi_term::Color::DarkGray)
+            "❯ "
         };
+        let glyph = if color {
+            Style::new()
+                .fg(look::muted_color(&app.theme))
+                .paint(raw)
+                .to_string()
+        } else {
+            raw.to_owned()
+        };
+        ed = ed.with_transient_prompt(Box::new(TransientPrompt { glyph }));
+    }
+    if app.cfg.shell.autosuggest {
         ed = ed.with_hinter(Box::new(XshHinter {
             completer,
-            style,
+            style: look.hint_style(),
             hint: String::new(),
         }));
     }
@@ -1226,18 +1550,10 @@ fn editor(app: &App) -> Result<Reedline> {
     })
 }
 
-async fn build_prompt(app: &App) -> String {
-    let cwd = app.shell.state().cwd().to_path_buf();
-    let mut values = Values::new();
-    for name in app.effects.segments.keys() {
-        let (n, c) = (name.clone(), cwd.clone());
-        if let Ok(Some(v)) = tokio::task::spawn_blocking(move || segment_values(&n, &c)).await {
-            values.insert(name.clone(), v);
-        }
-    }
+fn render_prompt_text(app: &App, cwd: &Path, values: &Values) -> String {
     let s = app.shell.state();
     let user = s.var("USER").unwrap_or("user");
-    let path = display_path(&cwd, s.home().as_deref());
+    let path = display_path(cwd, s.home().as_deref());
     let input = PromptInput {
         user,
         host: &app.host,
@@ -1249,7 +1565,7 @@ async fn build_prompt(app: &App) -> String {
         width: (cols / 2).max(24),
         ascii: app.cfg.ui.screen_reader,
     };
-    let pieces = render_prompt(&app.theme, &input, &app.effects.segments, &values, opts);
+    let pieces = render_prompt(&app.theme, &input, &app.effects.segments, values, opts);
     let mut text = if app.theme.plain || app.cfg.ui.no_color {
         plain(&pieces)
     } else {
@@ -1261,38 +1577,135 @@ async fn build_prompt(app: &App) -> String {
     text
 }
 
+/// Renders the prompt immediately (using cached segment values when available)
+/// and spawns parallel background segment refresh that triggers a live Reedline
+/// repaint if any segment value changes.
+fn spawn_async_prompt(
+    app: &App,
+    seg_cache: &Arc<Mutex<(PathBuf, Values)>>,
+    on_repaint: impl Fn() + Send + 'static,
+) -> (Arc<RwLock<String>>, tokio::task::JoinHandle<()>) {
+    let cwd = app.shell.state().cwd().to_path_buf();
+    let initial_values = seg_cache
+        .lock()
+        .ok()
+        .filter(|g| g.0 == cwd)
+        .map_or_else(Values::new, |g| g.1.clone());
+    let initial_text = render_prompt_text(app, &cwd, &initial_values);
+    let left = Arc::new(RwLock::new(initial_text.clone()));
+
+    let seg_names: Vec<String> = app.effects.segments.keys().cloned().collect();
+    if seg_names.is_empty() {
+        let handle = tokio::spawn(async {});
+        return (left, handle);
+    }
+
+    let path_env = app.shell.state().var("PATH").unwrap_or_default().to_owned();
+    let theme = app.theme.clone();
+    let segments = app.effects.segments.clone();
+    let user = app.shell.state().var("USER").unwrap_or("user").to_owned();
+    let host = app.host.clone();
+    let path_disp = display_path(&cwd, app.shell.state().home().as_deref());
+    let status = app.shell.last_status();
+    let no_color = app.cfg.ui.no_color;
+    let screen_reader = app.cfg.ui.screen_reader;
+    let left_bg = Arc::clone(&left);
+    let cache_bg = Arc::clone(seg_cache);
+
+    let handle = tokio::spawn(async move {
+        let mut set = tokio::task::JoinSet::new();
+        for name in seg_names {
+            let cwd_c = cwd.clone();
+            let path_c = path_env.clone();
+            set.spawn_blocking(move || {
+                let v = segment_values_with_path(&name, &cwd_c, &path_c);
+                (name, v)
+            });
+        }
+        let mut values = Values::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok((name, Some(v))) = res {
+                values.insert(name, v);
+            }
+        }
+        if let Ok(mut guard) = cache_bg.lock() {
+            *guard = (cwd, values.clone());
+        }
+        let cols = size().map_or(80, |(c, _)| c);
+        let input = PromptInput {
+            user: &user,
+            host: &host,
+            path: &path_disp,
+            status,
+        };
+        let opts = RenderOpts {
+            width: (cols / 2).max(24),
+            ascii: screen_reader,
+        };
+        let pieces = render_prompt(&theme, &input, &segments, &values, opts);
+        let mut updated = if theme.plain || no_color {
+            plain(&pieces)
+        } else {
+            to_ansi(&pieces)
+        };
+        if screen_reader {
+            updated = updated.replace('❯', ">");
+        }
+        if updated != initial_text {
+            if let Ok(mut w) = left_bg.write() {
+                *w = updated;
+            }
+            on_repaint();
+        }
+    });
+    (left, handle)
+}
+
 /// Exit status and run time of the last command, for the right side.
 fn build_right(app: &App, took: Option<std::time::Duration>) -> String {
     if !app.cfg.ui.right_prompt {
         return String::new();
     }
+    let color = !app.cfg.ui.no_color && !app.theme.plain;
+    let ascii = app.cfg.ui.screen_reader;
+    let err_style = look::to_nu_color(app.theme.error)
+        .map_or_else(|| Style::new().bold(), |c| Style::new().fg(c).bold());
+    let muted_style = Style::new().fg(look::muted_color(&app.theme));
+
     let mut parts = Vec::new();
     let code = app.shell.last_status();
     if code != 0 {
-        parts.push(format!("✘ {code}"));
+        let icon = if ascii { "x" } else { "✘" };
+        let badge = look::format_exit_badge(code);
+        let raw = format!("{icon} {badge}");
+        parts.push(if color {
+            err_style.paint(raw).to_string()
+        } else {
+            raw
+        });
     }
     if let Some(d) = took.filter(|d| d.as_secs() >= 1) {
-        parts.push(fmt_duration(d));
+        let raw = fmt_duration(d);
+        parts.push(if color {
+            muted_style.paint(raw).to_string()
+        } else {
+            raw
+        });
     }
     let jobs = app.shell.job_count();
     if jobs > 0 {
-        parts.push(format!("⚙ {jobs}"));
+        let raw = if ascii {
+            format!("jobs {jobs}")
+        } else {
+            format!("⚙ {jobs}")
+        };
+        parts.push(if color {
+            muted_style.paint(raw).to_string()
+        } else {
+            raw
+        });
     }
-    let text = parts.join(" ");
-    let text = if app.cfg.ui.screen_reader {
-        text.replace('✘', "x").replace('⚙', "jobs")
-    } else {
-        text
-    };
-    if app.cfg.ui.no_color || app.theme.plain || text.is_empty() {
-        return text;
-    }
-    let color = if code == 0 {
-        nu_ansi_term::Color::DarkGray
-    } else {
-        nu_ansi_term::Color::Red
-    };
-    color.paint(text).to_string()
+    parts.join(" ")
 }
 
 /// Programs that wait for the user, so a long run time is no news.
@@ -1300,12 +1713,38 @@ fn is_interactive_cmd(line: &str) -> bool {
     const LIST: &[&str] = &[
         "vi", "vim", "nvim", "nano", "emacs", "hx", "micro", "less", "more", "man", "ssh", "mosh",
         "top", "htop", "btop", "tmux", "screen", "xsh", "bash", "zsh", "fish", "sh", "python",
-        "python3", "node", "irb", "psql", "mysql", "sqlite3", "git", "fzf", "watch",
+        "python3", "node", "irb", "psql", "mysql", "sqlite3", "fzf", "watch",
     ];
-    words(line)
-        .into_iter()
-        .find(|w| !is_assignment(w) && w != "sudo")
-        .is_some_and(|w| LIST.contains(&w.rsplit('/').next().unwrap_or(&w)))
+    const INTERACTIVE_GIT: &[&str] = &[
+        "commit",
+        "rebase",
+        "add",
+        "log",
+        "diff",
+        "show",
+        "mergetool",
+        "difftool",
+        "bisect",
+    ];
+    let ws = words(line);
+    let mut it = ws
+        .iter()
+        .filter(|w| !is_assignment(w) && w.as_str() != "sudo");
+    let Some(first) = it.next() else {
+        return false;
+    };
+    let base = first.rsplit('/').next().unwrap_or(first);
+    if LIST.contains(&base) {
+        return true;
+    }
+    if base == "git" {
+        // Long-running non-interactive git operations (clone, fetch, push, pull, gc)
+        // SHOULD notify; only interactive git subcommands are skipped.
+        return it
+            .find(|a| !a.starts_with('-'))
+            .is_some_and(|sub| INTERACTIVE_GIT.contains(&sub.as_str()));
+    }
+    false
 }
 
 /// `1m 05s`, `3.2s`, or `1h 02m`.
@@ -1318,63 +1757,56 @@ fn fmt_duration(d: std::time::Duration) -> String {
     }
 }
 
-/// Shows `palette` and returns the chosen text. With `inline`, it appears
-/// under the prompt; otherwise (or when the window is short) it takes the
-/// alternate screen.
-fn pick(app: &App, palette: Palette, inline: bool) -> io::Result<Option<String>> {
-    fn run(palette: Palette, theme: &rushy_tui::Theme, inline: bool) -> io::Result<Option<String>> {
-        let mut term = if inline {
-            println!();
-            Terminal::with_options(
-                CrosstermBackend::new(io::stdout()),
-                TerminalOptions {
-                    viewport: Viewport::Inline(12),
-                },
-            )?
+fn fmt_hist_detail(entry: &rushy_history::Entry, home: Option<&str>, ascii: bool) -> String {
+    let mut parts = Vec::new();
+    if let Some(code) = entry.exit_code {
+        if code == 0 {
+            parts.push(if ascii { "ok".into() } else { "✓".into() });
         } else {
-            execute!(io::stdout(), EnterAlternateScreen)?;
-            Terminal::new(CrosstermBackend::new(io::stdout()))?
-        };
-        let mut pal = palette;
-        loop {
-            term.draw(|f| pal.render(f, f.area(), theme))?;
-            if let Event::Key(k) = event::read()? {
-                if k.kind != KeyEventKind::Press {
-                    continue;
-                }
-                match pal.on_key(k) {
-                    Action::None => {}
-                    Action::Close => break,
-                    Action::Choose(item) => {
-                        if inline {
-                            term.clear()?;
-                        }
-                        return Ok(Some(item.insert));
-                    }
-                }
-            }
+            let badge = look::format_exit_badge(code);
+            parts.push(if ascii {
+                format!("x {badge}")
+            } else {
+                format!("✗ {badge}")
+            });
         }
-        if inline {
-            term.clear()?;
-        }
-        Ok(None)
     }
-    let rows = size().map_or(24, |(_, r)| r);
-    let inline = inline && rows >= 14;
-    enable_raw_mode()?;
-    let result = run(palette, &app.theme, inline);
-    let restored = if inline {
-        execute!(io::stdout(), MoveUp(1))
-    } else {
-        execute!(io::stdout(), LeaveAlternateScreen)
-    };
-    disable_raw_mode()?;
-    restored?;
-    result
+    if let Some(ms) = entry.duration_ms.filter(|&m| m >= 100) {
+        if ms < 1000 {
+            parts.push(format!("{ms}ms"));
+        } else {
+            #[expect(clippy::cast_precision_loss, reason = "duration display precision")]
+            let s = ms as f64 / 1000.0;
+            parts.push(format!("{s:.1}s"));
+        }
+    }
+    if !entry.cwd.is_empty() {
+        parts.push(display_path(Path::new(&entry.cwd), home));
+    }
+    if let Some(dt) = chrono::DateTime::from_timestamp_millis(entry.ts) {
+        parts.push(dt.with_timezone(&chrono::Local).format("%H:%M").to_string());
+    }
+    parts.join(" · ")
 }
 
 fn history_items(app: &App) -> Vec<Item> {
     let mut seen = HashSet::new();
+    let entries = app.recent_entries(app.cfg.history.editor_entries);
+    if !entries.is_empty() {
+        let home = app.shell.state().home();
+        let ascii = app.cfg.ui.screen_reader;
+        return entries
+            .into_iter()
+            .rev()
+            .filter(|e| seen.insert(e.command.clone()))
+            .map(|e| Item {
+                kind: Kind::History,
+                detail: fmt_hist_detail(&e, home.as_deref(), ascii),
+                label: e.command.clone(),
+                insert: e.command,
+            })
+            .collect();
+    }
     app.recent_commands(app.cfg.history.editor_entries)
         .into_iter()
         .rev()
@@ -1395,27 +1827,96 @@ fn set_buffer(ed: &mut Reedline, text: &str) {
     ]);
 }
 
+#[expect(clippy::too_many_lines, reason = "handles all REPL host keybindings")]
 async fn host_command(app: &mut App, ed: &mut Reedline, cmd: &str) -> Option<i32> {
     match cmd {
-        SEARCH => match pick(
-            app,
-            Palette::new(history_items(app)).with_title("History search (Ctrl-R)"),
-            true,
-        ) {
-            Ok(Some(text)) => set_buffer(ed, &text),
-            Ok(None) => {}
-            Err(e) => eprintln!("xsh: search: {e}"),
-        },
-        PALETTE => match pick(app, Palette::new(app.palette_items()), false) {
-            Ok(Some(text)) => set_buffer(ed, &text),
-            Ok(None) => {}
-            Err(e) => eprintln!("xsh: palette: {e}"),
-        },
+        SEARCH => {
+            let seed = ed.current_buffer_contents().trim().to_owned();
+            let pal = Palette::new(history_items(app))
+                .with_title("History search (Ctrl-R)")
+                .with_initial_query(&seed)
+                .with_kind_col(false)
+                .with_history_mode(true)
+                .with_enter_edits(true);
+            match run_palette_action(pal, &app.theme, true) {
+                Ok(PaletteOutcome::Edit(text)) => set_buffer(ed, &text),
+                Ok(PaletteOutcome::Run(text)) => {
+                    set_buffer(ed, "");
+                    println!();
+                    return run_text(app, &text).await;
+                }
+                Ok(PaletteOutcome::Cancelled) => {}
+                Err(e) => look::print_error(
+                    &app.theme,
+                    app.cfg.ui.screen_reader,
+                    &format!("search: {e}"),
+                ),
+            }
+        }
+        PALETTE => {
+            let seed = ed.current_buffer_contents().trim().to_owned();
+            let pal = Palette::new(app.palette_items())
+                .with_initial_query(&seed)
+                .with_enter_edits(false);
+            match run_palette_action(pal, &app.theme, false) {
+                Ok(PaletteOutcome::Edit(text)) => set_buffer(ed, &text),
+                Ok(PaletteOutcome::Run(text)) => {
+                    if text.ends_with(' ') {
+                        set_buffer(ed, &text);
+                    } else {
+                        set_buffer(ed, "");
+                        return run_text(app, &text).await;
+                    }
+                }
+                Ok(PaletteOutcome::Cancelled) => {}
+                Err(e) => look::print_error(
+                    &app.theme,
+                    app.cfg.ui.screen_reader,
+                    &format!("palette: {e}"),
+                ),
+            }
+        }
+        AI_FIX => {
+            println!();
+            match cmds::fix(app, true).await {
+                Ok(Choice::Insert(c)) => set_buffer(ed, &c),
+                Ok(Choice::Run(c)) => {
+                    set_buffer(ed, "");
+                    return run_text(app, &c).await;
+                }
+                Ok(Choice::Cancel) => {}
+                Err(e) => {
+                    look::print_error(&app.theme, app.cfg.ui.screen_reader, &format!("{e:#}"));
+                }
+            }
+        }
         AI_SUGGEST | AI_AGENT | AI_AUTOPILOT => {
             let text = ed.current_buffer_contents().trim().to_owned();
             println!();
             if text.is_empty() {
-                eprintln!("xsh: type a description first, then press the AI key again");
+                // One-keystroke error fix: pressing Ctrl-Space on an empty line
+                // after a command failure invokes `ai fix` with edit-before-run.
+                if cmd == AI_SUGGEST && app.shell.last_failure().is_some() {
+                    match cmds::fix(app, true).await {
+                        Ok(Choice::Insert(c)) => set_buffer(ed, &c),
+                        Ok(Choice::Run(c)) => {
+                            set_buffer(ed, "");
+                            return run_text(app, &c).await;
+                        }
+                        Ok(Choice::Cancel) => {}
+                        Err(e) => look::print_error(
+                            &app.theme,
+                            app.cfg.ui.screen_reader,
+                            &format!("{e:#}"),
+                        ),
+                    }
+                    return None;
+                }
+                look::print_hint(
+                    &app.theme,
+                    app.cfg.ui.screen_reader,
+                    "type a description first, then press the AI key again (or Alt-X after a failure to fix it)",
+                );
                 return None;
             }
             if cmd == AI_SUGGEST {
@@ -1426,12 +1927,14 @@ async fn host_command(app: &mut App, ed: &mut Reedline, cmd: &str) -> Option<i32
                         return run_text(app, &c).await;
                     }
                     Ok(Choice::Cancel) => {}
-                    Err(e) => eprintln!("xsh: {e:#}"),
+                    Err(e) => {
+                        look::print_error(&app.theme, app.cfg.ui.screen_reader, &format!("{e:#}"));
+                    }
                 }
             } else {
                 set_buffer(ed, "");
                 if let Err(e) = cmds::agent_goal(app, &text, cmd == AI_AUTOPILOT).await {
-                    eprintln!("xsh: {e:#}");
+                    look::print_error(&app.theme, app.cfg.ui.screen_reader, &format!("{e:#}"));
                 }
             }
         }
@@ -1454,12 +1957,15 @@ fn auto_cd_target(app: &App, line: &str) -> Option<String> {
         return None;
     }
     let data = app.comp.read().ok()?;
-    if data
-        .commands
-        .iter()
-        .chain(&data.path_commands)
-        .any(|c| c == w)
-    {
+    let known = if data.known_commands.is_empty() {
+        data.commands
+            .iter()
+            .chain(&data.path_commands)
+            .any(|c| c == w)
+    } else {
+        data.known_commands.contains(w)
+    };
+    if known {
         return None;
     }
     let s = app.shell.state();
@@ -1475,7 +1981,12 @@ fn auto_cd_target(app: &App, line: &str) -> Option<String> {
 
 /// Prints close command names after `command not found`.
 fn suggest_typo(app: &App, line: &str) {
-    let Some(cmd) = words(line).into_iter().find(|w| !is_assignment(w)) else {
+    let cmd = app
+        .shell
+        .last_not_found()
+        .map(str::to_owned)
+        .or_else(|| words(line).into_iter().find(|w| !is_assignment(w)));
+    let Some(cmd) = cmd else {
         return;
     };
     let Ok(data) = app.comp.read() else {
@@ -1483,13 +1994,18 @@ fn suggest_typo(app: &App, line: &str) {
     };
     let hits = crate::hist::similar(&cmd, data.commands.iter().chain(&data.path_commands));
     if !hits.is_empty() {
-        eprintln!("xsh: did you mean: {}?", hits.join(", "));
+        look::print_hint(
+            &app.theme,
+            app.cfg.ui.screen_reader,
+            &format!("did you mean: {}?", hits.join(", ")),
+        );
     }
 }
 
 /// Runs a submitted line; `Some(code)` means the shell should exit.
 async fn run_text(app: &mut App, line: &str) -> Option<i32> {
-    let expanded =
+    // Only fetch/decrypt history when the line actually contains `!` or starts with `^`.
+    let expanded = if line.starts_with('^') || line.contains('!') {
         match crate::hist::expand(line, &app.recent_commands(app.cfg.history.editor_entries)) {
             Ok(Some(new)) => {
                 println!("{new}");
@@ -1497,17 +2013,22 @@ async fn run_text(app: &mut App, line: &str) -> Option<i32> {
             }
             Ok(None) => None,
             Err(e) => {
-                eprintln!("xsh: {e}");
+                look::print_error(&app.theme, app.cfg.ui.screen_reader, &e);
                 app.shell.state_mut().set_last_status(1);
                 return None;
             }
-        };
+        }
+    } else {
+        None
+    };
     let line = expanded.as_deref().unwrap_or(line);
     let auto_cd = auto_cd_target(app, line);
     let line = auto_cd.as_deref().unwrap_or(line);
     // Read the man pages of what was typed while it runs, so that the next
     // `-<Tab>` can suggest its options.
     app.man.prefetch(line);
+    app.shell.state_mut().clear_last_not_found();
+    let _ = app.shell.run_preexec(line).await;
     let res = run_line(app, line).await;
     if app.cfg.shell.suggest_typos && app.shell.last_status() == 127 {
         suggest_typo(app, line);
@@ -1516,13 +2037,24 @@ async fn run_text(app: &mut App, line: &str) -> Option<i32> {
         Ok(Flow::Exit(code)) => Some(code),
         Ok(Flow::Continue) => None,
         Err(e) => {
-            eprintln!("xsh: {e}");
+            if e.is_parse() {
+                look::print_syntax_error(&app.theme, app.cfg.ui.screen_reader, &e, line, None);
+            } else {
+                look::print_error(&app.theme, app.cfg.ui.screen_reader, &e.to_string());
+            }
             None
         }
     }
 }
 
 pub(crate) fn forward_signals(fg: &rushy_core::ForegroundHandle) {
+    let _ = forward_signals_with_traps(fg, None);
+}
+
+fn forward_signals_with_traps(
+    fg: &rushy_core::ForegroundHandle,
+    trap_tx: Option<&mpsc::UnboundedSender<&'static str>>,
+) -> bool {
     use tokio::signal::unix::{SignalKind, signal};
     const TSTP: i32 = 18;
     let tty = io::stdin().is_terminal();
@@ -1545,8 +2077,12 @@ pub(crate) fn forward_signals(fg: &rushy_core::ForegroundHandle) {
             continue;
         };
         let fg = fg.clone();
+        let tx = trap_tx.cloned();
         tokio::spawn(async move {
             while stream.recv().await.is_some() {
+                if let Some(t) = &tx {
+                    let _ = t.send(name);
+                }
                 // On a terminal, Ctrl-C already reached the whole foreground
                 // process group, so the child got its own SIGINT.
                 if name == "INT" && tty {
@@ -1559,34 +2095,99 @@ pub(crate) fn forward_signals(fg: &rushy_core::ForegroundHandle) {
             }
         });
     }
+    tty
 }
 
-fn watch_config(app: &App) -> Arc<AtomicBool> {
+fn watch_config(app: &App) -> (Arc<AtomicBool>, Option<mpsc::UnboundedSender<PathBuf>>) {
     let dirty = Arc::new(AtomicBool::new(false));
-    if app.cfg.ui.hot_reload {
-        match ConfigWatcher::new(app.paths.config_dir()) {
-            Ok(mut w) => {
-                let flag = Arc::clone(&dirty);
-                tokio::spawn(async move {
-                    while w.changed().await {
-                        flag.store(true, Ordering::SeqCst);
+    if !app.cfg.ui.hot_reload {
+        return (dirty, None);
+    }
+    match ConfigWatcher::new(app.paths.config_dir()) {
+        Ok(mut w) => {
+            let _ = w.watch_project_for_cwd(app.shell.state().cwd());
+            let flag = Arc::clone(&dirty);
+            let (cwd_tx, mut cwd_rx) = mpsc::unbounded_channel::<PathBuf>();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = w.changed() => {
+                            if !changed {
+                                break;
+                            }
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        Some(dir) = cwd_rx.recv() => {
+                            let _ = w.watch_project_for_cwd(&dir);
+                        }
                     }
-                });
-            }
-            Err(e) => eprintln!("xsh: hot reload is off: {e}"),
+                }
+            });
+            (dirty, Some(cwd_tx))
+        }
+        Err(e) => {
+            look::print_warn(
+                &app.theme,
+                app.cfg.ui.screen_reader,
+                &format!("hot reload is off: {e}"),
+            );
+            (dirty, None)
         }
     }
-    dirty
+}
+
+/// Snapshot of settings that require rebuilding the live `Reedline` editor.
+#[derive(PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "tracks independent Reedline config flags"
+)]
+struct EditorKey {
+    theme: String,
+    edit_mode: String,
+    autosuggest: bool,
+    no_color: bool,
+    screen_reader: bool,
+    transient_prompt: bool,
+    terminal_integration: bool,
+    ignore_space: bool,
+}
+
+impl EditorKey {
+    fn from(app: &App) -> Self {
+        Self {
+            theme: app.theme.name.clone(),
+            edit_mode: app.cfg.shell.edit_mode.clone(),
+            autosuggest: app.cfg.shell.autosuggest,
+            no_color: app.cfg.ui.no_color,
+            screen_reader: app.cfg.ui.screen_reader,
+            transient_prompt: app.cfg.ui.transient_prompt,
+            terminal_integration: app.cfg.shell.terminal_integration,
+            ignore_space: app.cfg.history.ignore_space,
+        }
+    }
 }
 
 /// The interactive loop. Returns the shell's exit status.
+#[expect(clippy::too_many_lines, reason = "main interactive REPL event loop")]
 pub async fn run(app: &mut App) -> Result<i32> {
-    forward_signals(&app.shell.state().foreground());
-    let reload = watch_config(app);
+    let (trap_tx, mut trap_rx) = mpsc::unbounded_channel::<&'static str>();
+    let job_ctl = forward_signals_with_traps(&app.shell.state().foreground(), Some(&trap_tx));
+    app.shell.state_mut().set_job_control(job_ctl);
+    let (reload, cwd_watch_tx) = watch_config(app);
     let mut ed = editor(app)?;
+    let mut ed_key = EditorKey::from(app);
+    let seg_cache: Arc<Mutex<(PathBuf, Values)>> =
+        Arc::new(Mutex::new((PathBuf::new(), Values::new())));
+    let mut last_watched_cwd = app.shell.state().cwd().to_path_buf();
     let mut took = None;
     let mut warned_jobs = false;
     loop {
+        while let Ok(sig_name) = trap_rx.try_recv() {
+            if let Err(e) = app.shell.run_signal_trap(sig_name).await {
+                look::print_error(&app.theme, app.cfg.ui.screen_reader, &e.to_string());
+            }
+        }
         if reload.swap(false, Ordering::SeqCst) {
             // App-only settings (font, window) change often and do not touch
             // the shell, so they stay silent.
@@ -1598,28 +2199,55 @@ pub async fn run(app: &mut App) -> Result<i32> {
                 || app.theme != before.1
                 || app.installed.len() != before.2
             {
-                eprintln!("xsh: configuration reloaded");
+                look::print_ok(
+                    &app.theme,
+                    app.cfg.ui.screen_reader,
+                    "configuration reloaded",
+                );
             }
         }
         let hooks = app.refresh_effects();
         app.run_hooks(hooks).await;
+        let cur_cwd = app.shell.state().cwd().to_path_buf();
+        if cur_cwd != last_watched_cwd {
+            if let Some(tx) = &cwd_watch_tx {
+                let _ = tx.send(cur_cwd.clone());
+            }
+            last_watched_cwd = cur_cwd;
+        }
+        // Rebuild the live Reedline editor if theme/key-mode/autosuggest changed.
+        let new_key = EditorKey::from(app);
+        if new_key != ed_key
+            && let Ok(rebuilt) = editor(app)
+        {
+            ed = rebuilt;
+            ed_key = new_key;
+        }
         for job in app.shell.reap_jobs() {
             if let JobState::Done(code) = job.state {
                 eprintln!("[{}] Done ({code})  {}", job.id, job.command);
             }
         }
+        let _ = app.shell.run_precmd().await;
         let term = app.cfg.shell.terminal_integration;
         if term {
             term::prompt_start(app.shell.state().cwd(), &app.host);
         }
+        let repaint = ed.repaint_signal();
+        let (prompt_left, seg_task) =
+            spawn_async_prompt(app, &seg_cache, move || repaint.request_repaint());
         let prompt = XshPrompt {
-            left: build_prompt(app).await,
+            left: prompt_left,
             right: build_right(app, took),
         };
         let sig = tokio::task::block_in_place(|| ed.read_line(&prompt))
             .context("failed to read input")?;
+        seg_task.abort();
         let exit = match sig {
-            Signal::Success(line) if line.trim().is_empty() => None,
+            Signal::Success(line) if line.trim().is_empty() => {
+                took = None;
+                None
+            }
             Signal::Success(line) => {
                 if term {
                     term::command_start(&line);
@@ -1633,7 +2261,12 @@ pub async fn run(app: &mut App) -> Result<i32> {
                 }
                 let limit = app.cfg.shell.notify_after_secs;
                 if limit > 0 && d.as_secs() >= limit && !is_interactive_cmd(&line) {
-                    term::notify(&line, app.shell.last_status(), &fmt_duration(d));
+                    term::notify_with_opts(
+                        &line,
+                        app.shell.last_status(),
+                        &fmt_duration(d),
+                        app.cfg.terminal.notify_silent,
+                    );
                 }
                 res
             }
@@ -1642,15 +2275,24 @@ pub async fn run(app: &mut App) -> Result<i32> {
                 println!();
                 Some(app.shell.last_status())
             }
+            Signal::CtrlC => {
+                took = None;
+                None
+            }
             _ => None,
         };
         if let Some(code) = exit {
             let jobs = app.shell.job_count();
             if app.cfg.shell.confirm_exit_with_jobs && jobs > 0 && !warned_jobs {
-                eprintln!("xsh: {jobs} job(s) still run; exit again to quit");
+                look::print_warn(
+                    &app.theme,
+                    app.cfg.ui.screen_reader,
+                    &format!("{jobs} job(s) still run; exit again to quit"),
+                );
                 warned_jobs = true;
                 continue;
             }
+            app.man.flush_cache();
             let _ = io::stdout().flush();
             return Ok(code);
         }
@@ -1706,6 +2348,7 @@ mod tests {
             keyword: s(8),
             comment: s(9),
             path: s(10),
+            ..highlight::Colors::default()
         };
         let h = ShellHighlighter {
             data: Arc::new(RwLock::new(data)),
@@ -1769,6 +2412,7 @@ mod tests {
             keyword: s(8),
             comment: s(9),
             path: s(10),
+            ..highlight::Colors::default()
         };
         let h = ShellHighlighter {
             data: Arc::new(RwLock::new(data)),
@@ -1792,7 +2436,7 @@ mod tests {
                 ("|".into(), s(7)),
                 ("'8080'".into(), s(5)),
                 (">".into(), s(7)),
-                ("out".into(), s(3)),
+                ("out".into(), Style::new()),
             ]
         );
         // Quoted command with arguments stays in command position, not a filter.
@@ -2081,7 +2725,9 @@ mod tests {
         let modes = c.complete("ai ", 3);
         assert_eq!(
             values(&modes),
-            ["agent", "claude", "explain", "fix", "suggest", "status"]
+            [
+                "agent", "chat", "claude", "explain", "fix", "suggest", "status"
+            ]
         );
         assert!(modes.suggestions()[0].description.is_some());
         assert_eq!(values(&c.complete("ai ex", 5)), ["explain"]);

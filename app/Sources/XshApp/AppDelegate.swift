@@ -3,6 +3,8 @@ import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var settingsWindow: NSWindow?
+    private var settingsKeyObserver: NSObjectProtocol?
+    private var appearanceObserver: NSKeyValueObservation?
     private var pendingURLs: [URL] = []
     private var launched = false
     private var menuStamp = ""
@@ -11,25 +13,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSWindow.allowsAutomaticWindowTabbing = false
         Session.warmLoginPath()
         Store.shared.start()
+        DesktopNotifications.shared.configure()
         NSApp.servicesProvider = self
         rebuildMenu()
         applyAppWide()
+
         NotificationCenter.default.addObserver(
             forName: .xshSettingsChanged, object: nil, queue: .main
         ) { [weak self] _ in
             self?.rebuildMenu()
             self?.applyAppWide()
         }
-        // SwiftTerm has no selection callback, so check after each mouse release.
-        NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event in
+
+        // React to live macOS Light/Dark appearance switches across all terminals.
+        appearanceObserver = NSApp.observe(\.effectiveAppearance, options: [.new]) { _, _ in
             DispatchQueue.main.async {
-                guard Store.shared.bool("terminal.copy_on_select"),
-                      let s = NSApp.keyWindow?.firstResponder as? Surface, s.selectionActive
-                else { return }
-                s.copy(self)
+                TerminalWindow.all.forEach { $0.reapply() }
             }
-            return event
         }
+
         if !Terminals.restore(), pendingURLs.isEmpty {
             Terminals.newWindow(profile: nil)
         }
@@ -40,7 +42,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Terminals.isTerminating = true
         Terminals.save()
+        Store.shared.flushPendingWrites()
+        for w in Array(TerminalWindow.all) {
+            w.shutdownAllPanes()
+        }
+        QuickTerminalController.shared.shutdown()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -95,14 +103,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
     }
 
-    /// A link can come from any web page: check it and ask first.
+    /// A link can come from any web page: check it and ask first. Supports IPv6 (`ssh://[::1]`).
     private func openSSH(_ u: URL) {
-        let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:")
-        let ok = { (s: String) in !s.hasPrefix("-") && s.unicodeScalars.allSatisfy(safe.contains) }
-        guard let host = u.host, !host.isEmpty, ok(host), ok(u.user ?? "") else { return }
-        let target = (u.user.map { $0 + "@" } ?? "") + host
+        let safeHost = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:[]")
+        let safeUser = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        guard let rawHost = u.host, !rawHost.isEmpty,
+              !rawHost.hasPrefix("-"),
+              rawHost.unicodeScalars.allSatisfy(safeHost.contains)
+        else { return }
+        if let user = u.user {
+            guard !user.hasPrefix("-"), user.unicodeScalars.allSatisfy(safeUser.contains) else { return }
+        }
+        let cleanHost: String
+        if rawHost.hasPrefix("["), rawHost.hasSuffix("]"), rawHost.count > 2 {
+            cleanHost = String(rawHost.dropFirst().dropLast())
+        } else {
+            cleanHost = rawHost
+        }
+        let target = (u.user.map { $0 + "@" } ?? "") + cleanHost
         var cmd = "ssh"
-        if let port = u.port { cmd += " -p \(port)" }
+        if let port = u.port, (1...65535).contains(port) { cmd += " -p \(port)" }
         cmd += " -- " + shellQuote(target)
         let a = NSAlert()
         a.messageText = "Open an SSH connection to \(target)?"
@@ -113,9 +133,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         runSoon(in: Terminals.newTab(profile: nil), cmd)
     }
 
-    /// The shell needs a moment to start before it can read a line.
+    /// Sends a command line once the shell is ready to read input.
     private func runSoon(in w: TerminalWindow, _ line: String) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { w.type(line) }
+        w.type(line)
     }
 
     /// Finder service: `New xsh Tab Here`.
@@ -131,17 +151,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func rebuildMenu() {
         let s = Store.shared
         let names = s.profiles.compactMap { $0["name"] as? String }
-        let keys = s.config["keys"] as? [String: Any] ?? [:]
-        let stamp = names.joined(separator: "\u{1}") + keys.map { "\($0.key)=\($0.value)" }.sorted().joined()
+        let keyNames = Store.defaults.keys.filter { $0.hasPrefix("keys.") }.sorted()
+        let keyStamp = keyNames.map { "\($0)=\(s.string($0))" }.joined(separator: "\u{2}")
+        let stamp = names.joined(separator: "\u{1}") + "\u{3}" + keyStamp
         guard stamp != menuStamp else { return }
         menuStamp = stamp
         NSApp.mainMenu = MainMenu.build(delegate: self, profiles: names)
     }
 
-    func validateMenuItem(_ item: NSMenuItem) -> Bool { true }
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(reopenClosedTab(_:)) {
+            return Terminals.hasClosedTabs
+        }
+        return true
+    }
 
     @objc func newWindow(_ sender: Any?) { Terminals.newWindow(profile: nil) }
     @objc func newTab(_ sender: Any?) { Terminals.newTab(profile: nil) }
+    @objc func reopenClosedTab(_ sender: Any?) { Terminals.reopenClosedTab() }
 
     private func profile(_ sender: Any?) -> Profile? {
         guard let name = (sender as? NSMenuItem)?.representedObject as? String else { return nil }
@@ -160,19 +187,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc func showSettings(_ sender: Any?) {
         if settingsWindow == nil {
             let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 860, height: 620),
+                contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false)
             w.title = "xsh Settings"
             w.contentViewController = SettingsHost()
-            w.setContentSize(NSSize(width: 860, height: 620))
+            w.setContentSize(NSSize(width: 880, height: 640))
             w.minSize = NSSize(width: 680, height: 420)
             w.isReleasedWhenClosed = false
             w.tabbingMode = .disallowed
             w.center()
             settingsWindow = w
+            settingsKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: w,
+                queue: .main
+            ) { _ in
+                // Restore menu bar and Dock visibility when Settings is focused over a fillsScreen terminal.
+                NSApp.presentationOptions = []
+            }
         }
+        NSApp.presentationOptions = []
         settingsWindow?.makeKeyAndOrderFront(sender)
         NSApp.activate(ignoringOtherApps: true)
     }
