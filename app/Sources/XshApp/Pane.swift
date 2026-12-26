@@ -562,6 +562,9 @@ final class Pane: NSView, LocalProcessTerminalViewDelegate {
         hasReceivedOutput = false
         exitBanner.isHidden = true
         needsLayout = true
+        surface.setProcessOutputHandler { [weak self] in
+            DispatchQueue.main.async { self?.markOutputReceived() }
+        }
         surface.startProcess(
             executable: program,
             args: args,
@@ -596,6 +599,7 @@ final class Pane: NSView, LocalProcessTerminalViewDelegate {
     private func markOutputReceived() {
         guard !hasReceivedOutput else { return }
         hasReceivedOutput = true
+        surface.setProcessOutputHandler(nil)
         guard !pendingReadyLines.isEmpty else { return }
         readyFallbackWork?.cancel()
         readyFallbackWork = nil

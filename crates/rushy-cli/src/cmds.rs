@@ -1154,7 +1154,8 @@ impl AgentHost for CliHost<'_> {
                     eprint!("\n{}  ", self.pal.rail());
                     self.streamed_text = true;
                 }
-                let formatted = delta.replace('\n', &format!("\n{}  ", self.pal.rail()));
+                let formatted = sanitize_stream_chunk(&delta)
+                    .replace('\n', &format!("\n{}  ", self.pal.rail()));
                 eprint!("{formatted}");
                 let _ = std::io::stderr().flush();
             }
@@ -1267,6 +1268,70 @@ impl AgentHost for CliHost<'_> {
     fn stopped(&self) -> bool {
         self.interrupted.load(Ordering::SeqCst)
     }
+
+    fn extra_tools(&self) -> Vec<rushy_ai::ToolSpec> {
+        const ALLOWED: &[&str] = &["read_file", "list_dir", "find_files", "search_text"];
+        crate::mcp::tools()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                let name = t["name"].as_str()?;
+                if !ALLOWED.contains(&name) {
+                    return None;
+                }
+                Some(rushy_ai::ToolSpec {
+                    name: name.to_owned(),
+                    description: t["description"].as_str().unwrap_or_default().to_owned(),
+                    parameters: t["inputSchema"].clone(),
+                })
+            })
+            .collect()
+    }
+
+    async fn run_tool(
+        &mut self,
+        _step: usize,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Option<String> {
+        if !matches!(
+            name,
+            "read_file" | "list_dir" | "find_files" | "search_text"
+        ) {
+            return None;
+        }
+        let Ok(root) = self.shell.state().cwd().canonicalize() else {
+            return Some("error: working directory is not available".to_owned());
+        };
+        let res = match name {
+            "read_file" => crate::mcp::read_file(&root, args),
+            "list_dir" => crate::mcp::list_dir(&root, args),
+            "find_files" => crate::mcp::find_files(&root, args),
+            "search_text" => crate::mcp::search_text(&root, args),
+            _ => return None,
+        };
+        Some(match res {
+            Ok(text) => text,
+            Err(e) => format!("error: {e}"),
+        })
+    }
+
+    fn refresh_context(&self) -> Option<String> {
+        let cwd = self.shell.state().cwd();
+        let mut out = format!(
+            "Working directory: {}\nLast exit status: {}",
+            cwd.display(),
+            self.shell.last_status(),
+        );
+        if let Some(vals) = rushy_tui::segment_values("git", cwd)
+            && let Some(branch) = vals.get("branch")
+        {
+            out.push_str("\nGit branch: ");
+            out.push_str(branch);
+        }
+        Some(out)
+    }
 }
 
 fn format_key_spec(spec: &KeySpec) -> String {
@@ -1306,6 +1371,16 @@ fn ai_status(app: &App) -> Result<i32> {
     Ok(0)
 }
 
+pub(crate) fn sanitize_stream_chunk(chunk: &str) -> String {
+    let mut out = String::with_capacity(chunk.len());
+    for c in chunk.chars() {
+        if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
 async fn ai_explain(app: &mut App, command: &str) -> Result<i32> {
     let rt = app.ai()?;
     let ctx = app.ai_context(&rt.cfg).await;
@@ -1327,7 +1402,7 @@ async fn ai_explain(app: &mut App, command: &str) -> Result<i32> {
                     eprintln!();
                     streamed = true;
                 }
-                eprint!("{delta}");
+                eprint!("{}", sanitize_stream_chunk(&delta));
                 let _ = std::io::stderr().flush();
             }
             Ok(()) = tokio::signal::ctrl_c() => break Err(anyhow::anyhow!("stopped")),
@@ -1366,7 +1441,6 @@ async fn ai_explain(app: &mut App, command: &str) -> Result<i32> {
 #[expect(clippy::too_many_lines, reason = "interactive multi-turn chat loop")]
 async fn ai_chat(app: &mut App, initial: Vec<String>) -> Result<i32> {
     let rt = app.ai()?;
-    let ctx = app.ai_context(&rt.cfg).await;
     let aliases = app.shell.state().aliases().clone();
     let assistant = make_assistant(&rt, &aliases);
     let pal = Pal::for_app(app);
@@ -1417,6 +1491,7 @@ async fn ai_chat(app: &mut App, initial: Vec<String>) -> Result<i32> {
             continue;
         }
 
+        let ctx = app.ai_context(&rt.cfg).await;
         let mut spin = Spinner::start(&pal, "Thinking…");
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let mut streamed = false;
@@ -1432,7 +1507,7 @@ async fn ai_chat(app: &mut App, initial: Vec<String>) -> Result<i32> {
                             println!();
                             streamed = true;
                         }
-                        print!("{delta}");
+                        print!("{}", sanitize_stream_chunk(&delta));
                         let _ = std::io::stdout().flush();
                     }
                     Ok(()) = tokio::signal::ctrl_c() => break Err(anyhow::anyhow!("stopped")),
@@ -1443,6 +1518,9 @@ async fn ai_chat(app: &mut App, initial: Vec<String>) -> Result<i32> {
         match res {
             Ok(Ok((reply, usage))) => {
                 if streamed {
+                    while let Ok(delta) = rx.try_recv() {
+                        print!("{}", sanitize_stream_chunk(&delta));
+                    }
                     println!();
                 } else {
                     print!("\n{}", pal.bubble(&reply, "xsh"));
@@ -1451,8 +1529,11 @@ async fn ai_chat(app: &mut App, initial: Vec<String>) -> Result<i32> {
                     eprint!("{}", pal.usage_line(&u));
                     total_usage += u;
                 }
-                history.push(ChatMessage::user(&user_msg));
-                history.push(ChatMessage::assistant(reply, Vec::new()));
+                history.push(ChatMessage::user(rushy_ai::redact_secrets(&user_msg)));
+                history.push(ChatMessage::assistant(
+                    rushy_ai::redact_secrets(&reply),
+                    Vec::new(),
+                ));
             }
             Ok(Err(e)) => {
                 look::print_error(&app.theme, app.cfg.ui.screen_reader, &format!("{e:#}"));

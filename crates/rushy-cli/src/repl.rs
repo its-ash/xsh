@@ -14,10 +14,10 @@ use nu_ansi_term::Style;
 use ratatui::crossterm::terminal::{disable_raw_mode, size};
 use reedline::{
     ColumnarMenu, Completer, CompletionResult, EditCommand, Emacs, FileBackedHistory, Highlighter,
-    Hinter, History, HistoryItem, KeyCode, KeyModifiers, MenuBuilder, Osc133Markers, Prompt,
-    PromptEditMode, PromptHistorySearch, PromptViMode, Reedline, ReedlineEvent, ReedlineMenu,
-    SearchQuery, Signal, Span, StyledText, Suggestion, ValidationResult, Validator, Vi,
-    default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
+    Hinter, History, HistoryItem, KeyCode, KeyModifiers, MenuBuilder, Osc133Markers, Osc633Markers,
+    Prompt, PromptEditMode, PromptHistorySearch, PromptViMode, Reedline, ReedlineEvent,
+    ReedlineMenu, SearchQuery, Signal, Span, StyledText, Suggestion, ValidationResult, Validator,
+    Vi, default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
     default_vi_visual_keybindings,
 };
 use rushy_core::parser;
@@ -1495,12 +1495,13 @@ fn editor(app: &App) -> Result<Reedline> {
         .with_ansi_colors(color)
         .with_history(Box::new(history))
         .with_history_exclusion_prefix(app.cfg.history.ignore_space.then(|| " ".to_owned()))
-        .with_semantic_markers(
-            app.cfg
-                .shell
-                .terminal_integration
-                .then(Osc133Markers::boxed),
-        )
+        .with_semantic_markers(app.cfg.shell.terminal_integration.then(|| {
+            if term::is_vscode() {
+                Osc633Markers::boxed()
+            } else {
+                Osc133Markers::boxed()
+            }
+        }))
         .with_validator(Box::new(ShellValidator {
             data: Arc::clone(&app.comp),
         }))
@@ -2739,7 +2740,7 @@ mod tests {
         assert!(!listed.iter().any(|m| m == "gpt-4o"));
         assert_eq!(
             values(&c.complete("ai explain --model claude-son", 29)),
-            ["claude-sonnet-4-20250514"]
+            ["claude-sonnet-4-5-20250929", "claude-sonnet-4-20250514"]
         );
         // After the model, the modes again; `ai claude` takes Claude Code names.
         assert_eq!(values(&c.complete("ai --model x a", 14)), ["agent"]);

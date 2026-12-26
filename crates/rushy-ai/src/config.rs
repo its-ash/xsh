@@ -30,9 +30,9 @@ use zeroize::Zeroize as _;
 use crate::{Error, Result};
 
 /// Default Anthropic model.
-pub const ANTHROPIC_MODEL: &str = "claude-sonnet-4-20250514";
+pub const ANTHROPIC_MODEL: &str = "claude-sonnet-4-5-20250929";
 /// Default OpenAI model.
-pub const OPENAI_MODEL: &str = "gpt-4o-mini";
+pub const OPENAI_MODEL: &str = "gpt-5-mini";
 /// Default Ollama model.
 pub const OLLAMA_MODEL: &str = "llama3.1:8b";
 
@@ -42,12 +42,12 @@ pub const OLLAMA_MODEL: &str = "llama3.1:8b";
 pub fn known_models(provider: &str) -> &'static [&'static str] {
     match provider {
         "anthropic" => &[
+            "claude-sonnet-4-5-20250929",
+            "claude-opus-4-5-20251101",
+            "claude-haiku-4-5-20251001",
             "claude-sonnet-4-20250514",
             "claude-opus-4-20250514",
-            "claude-haiku-4-5-20251001",
             "claude-3-7-sonnet-20250219",
-            "claude-3-5-sonnet-20241022",
-            "claude-3-5-haiku-20241022",
         ],
         "openai" => &[
             "gpt-5",
@@ -366,6 +366,11 @@ impl AiConfig {
                 "default.max_context_tokens ({}) must be at least 512",
                 self.default.max_context_tokens
             )));
+        }
+        if self.default.max_tokens == 0 {
+            return Err(Error::InvalidConfig(
+                "default.max_tokens must be greater than 0".into(),
+            ));
         }
         if self.default.timeout_secs < 5 {
             return Err(Error::InvalidConfig(format!(

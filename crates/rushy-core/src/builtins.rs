@@ -2084,7 +2084,34 @@ fn set(args: &[String], state: &mut ShellState) -> Output {
             }
             continue;
         }
-        for c in a.chars().skip(1) {
+        let mut chars = a.chars().skip(1);
+        while let Some(c) = chars.next() {
+            if c == 'o' {
+                let inline: String = chars.collect();
+                let opt_name = if !inline.is_empty() {
+                    Some(inline)
+                } else if let Some(next) = args.get(i + 1) {
+                    i += 1;
+                    Some(next.clone())
+                } else {
+                    None
+                };
+                if let Some(name) = opt_name {
+                    if !SET_OPTIONS.contains(&name.as_str()) || !state.set_option(&name, on) {
+                        res.error(2, format!("set: {name}: invalid option name"));
+                    }
+                } else {
+                    for name in SET_OPTIONS {
+                        let v = state.options().get(name).unwrap_or(false);
+                        let _ = if on {
+                            writeln!(res.stdout, "{name:<15}{}", if v { "on" } else { "off" })
+                        } else {
+                            writeln!(res.stdout, "set {}o {name}", if v { '-' } else { '+' })
+                        };
+                    }
+                }
+                break;
+            }
             let name = match c {
                 'e' => "errexit",
                 'x' => "xtrace",
@@ -2619,6 +2646,11 @@ mod tests {
     fn set_and_shopt_change_options() {
         let mut s = st();
         set(&args(&["-eu", "-o", "pipefail"]), &mut s);
+        assert!(s.options().errexit && s.options().nounset && s.options().pipefail);
+        set(&args(&["+euo", "pipefail"]), &mut s);
+        assert!(!s.options().errexit && !s.options().nounset && !s.options().pipefail);
+        let combined = set(&args(&["-euo", "pipefail"]), &mut s);
+        assert_eq!(combined.status, 0);
         assert!(s.options().errexit && s.options().nounset && s.options().pipefail);
         set(&args(&["+e", "--", "a", "b"]), &mut s);
         assert!(!s.options().errexit);

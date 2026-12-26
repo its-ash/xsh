@@ -152,32 +152,47 @@ fn zsh_rc_files(home: &Path, zdotdir: Option<&std::ffi::OsStr>) -> Vec<PathBuf> 
     ]
 }
 
+fn bash_rc_files(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".bash_profile"),
+        home.join(".bash_login"),
+        home.join(".profile"),
+        home.join(".bashrc"),
+    ]
+}
+
 /// Returns the shell name and the rc/profile files it reads.
 fn target(mode: &str) -> Option<(&'static str, Vec<PathBuf>)> {
     let home = PathBuf::from(std::env::var_os("HOME").filter(|v| !v.is_empty())?);
     let shell = match mode {
         "off" | "none" => return None,
         "zsh" | "bash" => mode.to_owned(),
-        _ => Path::new(&std::env::var("SHELL").ok()?)
-            .file_name()?
-            .to_string_lossy()
-            .into_owned(),
+        _ => std::env::var("SHELL")
+            .ok()
+            .and_then(|s| {
+                Path::new(&s)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default(),
     };
+    let zdot = std::env::var_os("ZDOTDIR");
     match shell.as_str() {
-        "zsh" => {
-            let zdot = std::env::var_os("ZDOTDIR");
-            Some(("zsh", zsh_rc_files(&home, zdot.as_deref())))
+        "zsh" => Some(("zsh", zsh_rc_files(&home, zdot.as_deref()))),
+        "bash" => Some(("bash", bash_rc_files(&home))),
+        _ => {
+            // When `$SHELL` is `xsh` (e.g. VS Code profile or login shell),
+            // fall back to whichever macOS shell rc files exist in `$HOME`.
+            let zsh = zsh_rc_files(&home, zdot.as_deref());
+            if zsh.iter().any(|p| p.is_file()) {
+                return Some(("zsh", zsh));
+            }
+            let bash = bash_rc_files(&home);
+            if bash.iter().any(|p| p.is_file()) {
+                return Some(("bash", bash));
+            }
+            None
         }
-        "bash" => Some((
-            "bash",
-            vec![
-                home.join(".bash_profile"),
-                home.join(".bash_login"),
-                home.join(".profile"),
-                home.join(".bashrc"),
-            ],
-        )),
-        _ => None,
     }
 }
 

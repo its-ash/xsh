@@ -1819,7 +1819,7 @@ dependencies = [
 
 [[package]]
 name = "rushy-ai"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-trait",
  "keyring",
@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "rushy-bundles"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "globset",
  "hex",
@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "rushy-cli"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "rushy-config"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "dirs",
  "figment",
@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "rushy-core"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "nix",
  "rustix 1.1.5",
@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "rushy-history"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -1934,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "rushy-pty"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "base64 0.22.1",
  "portable-pty",
@@ -1948,7 +1948,7 @@ dependencies = [
 
 [[package]]
 name = "rushy-tui"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "chrono",
  "notify",

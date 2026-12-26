@@ -157,7 +157,7 @@ enum Catalog {
                 Setting("terminal.login_shell", "Start another shell as a login shell", .toggle),
                 Setting("terminal.env", "Environment variables", .list("NAME=value, one per line")),
                 Setting("terminal.term", "TERM", .text("xterm-256color")),
-                Setting("terminal.scrollback", "Scrollback lines", .number(0...1_000_000, step: 1000, unit: ""), "0 turns the scrollback off."),
+                Setting("terminal.scrollback", "Scrollback lines", .number(0...50_000, step: 1000, unit: ""), "0 turns the scrollback off."),
             ]),
             SettingGroup("Cursor", [
                 Setting("terminal.cursor_style", "Shape", .choice([
@@ -316,12 +316,14 @@ enum Catalog {
                 Setting("ai.providers.custom.model", "Custom model", .text("Fetch models or type a name")),
             ], searchOnly: true),
             SettingGroup("Model settings", [
+                Setting("ai.default.timeout_secs", "Request timeout", .number(5...3600, step: 5, unit: "seconds")),
                 Setting("ai.default.temperature", "Temperature", .decimal(0...2, step: 0.1)),
                 Setting("ai.default.max_tokens", "Answer limit", .number(16...200_000, step: 256, unit: "tokens")),
-                Setting("ai.default.max_context_tokens", "Context limit", .number(0...2_000_000, step: 1000, unit: "tokens")),
+                Setting("ai.default.max_context_tokens", "Context limit", .number(512...2_000_000, step: 1000, unit: "tokens")),
             ]),
             SettingGroup("Safety", [
-                Setting("ai.default.safety_review", "Ask the model to review each command", .toggle),
+                Setting("ai.default.safety_review", "Review commands with the model", .toggle),
+                Setting("ai.default.review_model", "Review model", .text("Use the selected model")),
                 Setting("ai.default.approve_each_step", "Ask before each agent step", .toggle),
                 Setting("ai.default.autopilot", "Agent autopilot", .toggle,
                         "Runs each command without a question, up to 50 steps. The safety checks stay on. Ctrl-C stops the agent."),

@@ -31,7 +31,7 @@ use tokio::net::UnixListener;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::app::{App, display_path};
-use crate::cmds::CliHost;
+use crate::cmds::{CliHost, sanitize_stream_chunk};
 use crate::hud::{self, StepAction};
 use crate::mcp;
 use crate::pretty::{Pal, StepLog};
@@ -230,8 +230,8 @@ fn tail(text: &str, max: usize) -> &str {
 }
 
 fn render(out: &CommandOutput) -> String {
-    let stdout = rushy_ai::redact_secrets(&out.stdout);
-    let stderr = rushy_ai::redact_secrets(&out.stderr);
+    let stdout = rushy_ai::redact_secrets(&rushy_ai::strip_ansi(&out.stdout));
+    let stderr = rushy_ai::redact_secrets(&rushy_ai::strip_ansi(&out.stderr));
     format!(
         "exit status: {}\nstdout:\n{}\nstderr:\n{}",
         out.status,
@@ -286,16 +286,6 @@ fn sanitize_line(s: &str) -> String {
         } else if c == '\t' {
             out.push_str("    ");
         } else if !c.is_control() {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn sanitize_stream_chunk(chunk: &str) -> String {
-    let mut out = String::with_capacity(chunk.len());
-    for c in chunk.chars() {
-        if c == '\n' || c == '\t' || !c.is_control() {
             out.push(c);
         }
     }
@@ -400,6 +390,19 @@ fn parse_claude_usage(u: &Value) -> Option<TokenUsage> {
 struct Session {
     history: Vec<String>,
     bundles: Vec<String>,
+}
+
+impl Session {
+    fn gather(app: &App, cfg: &AiConfig) -> Self {
+        Self {
+            history: app.recent_commands(cfg.context.history.min(15)),
+            bundles: if cfg.context.bundles {
+                app.effects.active.iter().cloned().collect()
+            } else {
+                Vec::new()
+            },
+        }
+    }
 }
 
 /// One `ai claude` run: the host that prints and runs, and the rules.
@@ -1069,7 +1072,9 @@ async fn start(opts: StartOpts<'_>) -> Result<Started> {
         .spawn()
         .with_context(|| format!("cannot start {}", opts.claude.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(opts.goal.as_bytes()).await?;
+        stdin
+            .write_all(rushy_ai::redact_secrets(opts.goal).as_bytes())
+            .await?;
         drop(stdin);
     }
     let stdout = child.stdout.take().context("no output from Claude Code")?;
@@ -1289,16 +1294,6 @@ fn finish_run(app: &App, fin: RunFinish<'_>) -> i32 {
     }
 }
 
-fn resolve_approval_mode(app: &App, auto: bool) -> (bool, Option<usize>) {
-    // Read `ai.toml` only for approval/autopilot preferences; never fail
-    // `ai claude` on an unrelated xsh provider key or network error.
-    let ai_cfg = AiConfig::load(&app.paths.ai_file()).ok();
-    let auto = auto || ai_cfg.as_ref().is_some_and(|c| c.default.autopilot);
-    let ask_each = !auto && ai_cfg.as_ref().is_none_or(|c| c.default.approve_each_step);
-    let max_steps = (!ask_each).then_some(AUTOPILOT_MAX_STEPS);
-    (ask_each, max_steps)
-}
-
 /// `ai claude [--auto] [--model M] [--continue | --resume ID] <goal>`.
 pub async fn run_with_options(
     app: &mut App,
@@ -1319,11 +1314,10 @@ pub async fn run_with_options(
         .cwd()
         .canonicalize()
         .context("the working directory is not available")?;
-    let (ask_each, max_steps) = resolve_approval_mode(app, auto);
-    let session = Session {
-        history: app.recent_commands(15),
-        bundles: app.effects.active.iter().cloned().collect(),
-    };
+    let cfg = AiConfig::load(&app.paths.ai_file()).unwrap_or_default();
+    let ask_each = !auto && !cfg.default.autopilot && cfg.default.approve_each_step;
+    let max_steps = (!ask_each).then_some(AUTOPILOT_MAX_STEPS);
+    let session = Session::gather(app, &cfg);
 
     let path = app.shell.state().var("PATH").map(str::to_owned);
     let Started {

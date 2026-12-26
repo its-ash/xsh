@@ -316,7 +316,7 @@ fn edit_ai(app: &App, edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(
     let mut doc = text.parse::<toml_edit::DocumentMut>()?;
     edit(&mut doc)?;
     let new = doc.to_string();
-    rushy_config::parse_toml::<AiConfig>(&file, &new)?;
+    rushy_config::parse_toml::<AiConfig>(&file, &new)?.validate()?;
     let dir = app.paths.config_dir();
     std::fs::create_dir_all(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;

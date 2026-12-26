@@ -447,6 +447,24 @@ fn map_anthropic_stop(reason: Option<&str>) -> StopReason {
     }
 }
 
+fn openai_content_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(s) = p.as_str() {
+                    out.push_str(s);
+                } else if let Some(s) = p["text"].as_str() {
+                    out.push_str(s);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
 fn parse_openai_response(v: &Value) -> Result<AiResponse> {
     let choice = v
         .pointer("/choices/0")
@@ -469,7 +487,7 @@ fn parse_openai_response(v: &Value) -> Result<AiResponse> {
         })
         .unwrap_or_default();
     Ok(AiResponse {
-        content: msg["content"].as_str().unwrap_or_default().to_owned(),
+        content: openai_content_text(&msg["content"]),
         tool_calls,
         stop: map_openai_finish(choice["finish_reason"].as_str()),
         usage: parse_openai_usage(v),
@@ -537,35 +555,39 @@ impl OpenAiStreamState {
         &mut self,
         line: &str,
         on_event: Option<&mpsc::UnboundedSender<StreamEvent>>,
-    ) -> bool {
+    ) -> Result<bool> {
         let Some(data) = line.strip_prefix("data:") else {
-            return false;
+            return Ok(false);
         };
         let payload = data.trim();
         if payload.is_empty() {
-            return false;
+            return Ok(false);
         }
         if payload == "[DONE]" {
-            return true;
+            return Ok(true);
         }
-        let Ok(v) = serde_json::from_str::<Value>(payload) else {
-            return false;
-        };
+        let v: Value = serde_json::from_str(payload)?;
+        if let Some(error) = v.get("error").filter(|e| !e.is_null()) {
+            let message = error["message"]
+                .as_str()
+                .or_else(|| error.as_str())
+                .unwrap_or("stream error");
+            return Err(Error::BadResponse(message.to_owned()));
+        }
         if let Some(u) = parse_openai_usage(&v) {
             self.usage = Some(u);
         }
         let Some(choice) = v.pointer("/choices/0") else {
-            return false;
+            return Ok(false);
         };
         if let Some(reason) = choice["finish_reason"].as_str() {
             self.stop = Some(map_openai_finish(Some(reason)));
         }
         let delta = &choice["delta"];
-        if let Some(text) = delta["content"].as_str()
-            && !text.is_empty()
-        {
-            self.content.push_str(text);
-            emit_delta(on_event, text);
+        let text = openai_content_text(&delta["content"]);
+        if !text.is_empty() {
+            self.content.push_str(&text);
+            emit_delta(on_event, &text);
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
             for tc in calls {
@@ -588,7 +610,7 @@ impl OpenAiStreamState {
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     fn finish(self) -> AiResponse {
@@ -633,9 +655,7 @@ impl AnthropicStreamState {
         if payload.is_empty() {
             return Ok(());
         }
-        let Ok(v) = serde_json::from_str::<Value>(payload) else {
-            return Ok(());
-        };
+        let v: Value = serde_json::from_str(payload)?;
         match v["type"].as_str() {
             Some("message_start") => self.apply_usage_obj(v.pointer("/message/usage")),
             Some("content_block_start") => self.apply_block_start(&v, on_event),
@@ -976,7 +996,9 @@ impl OpenAiProvider {
             .map_err(|_| Error::Url(self.base.to_string()))?;
         let mut body = self.body(req);
         body["stream"] = json!(true);
-        body["stream_options"] = json!({"include_usage": true});
+        if self.name == "openai" {
+            body["stream_options"] = json!({"include_usage": true});
+        }
         let mut res = send_stream_response(self.name, on_event, || {
             let mut http = self.http.post(url.clone()).json(&body);
             if let Some(k) = &self.key {
@@ -1002,14 +1024,17 @@ impl OpenAiProvider {
                 break;
             };
             for line in line_buf.push_chunk(&chunk)? {
-                if state.push_line(&line, on_event) {
+                if state.push_line(&line, on_event)? {
                     done = true;
                     break;
                 }
             }
         }
         if !done && let Some(line) = line_buf.finish() {
-            let _ = state.push_line(&line, on_event);
+            done = state.push_line(&line, on_event)?;
+        }
+        if !done && state.stop.is_none() {
+            return Err(Error::BadResponse("incomplete chat stream".into()));
         }
         Ok(state.finish())
     }
@@ -1185,13 +1210,29 @@ impl AnthropicProvider {
             "messages": messages,
         });
         if !system.is_empty() {
-            body["system"] = Value::String(system);
+            body["system"] = json!([{
+                "type": "text",
+                "text": system,
+                "cache_control": {"type": "ephemeral"},
+            }]);
         }
         if !req.tools.is_empty() {
+            let last_idx = req.tools.len() - 1;
             body["tools"] = Value::Array(
                 req.tools
                     .iter()
-                    .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.parameters}))
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let mut spec = json!({
+                            "name": t.name,
+                            "description": t.description,
+                            "input_schema": t.parameters,
+                        });
+                        if i == last_idx {
+                            spec["cache_control"] = json!({"type": "ephemeral"});
+                        }
+                        spec
+                    })
                     .collect(),
             );
         }
@@ -1235,6 +1276,9 @@ impl AnthropicProvider {
         }
         if let Some(line) = line_buf.finish() {
             state.push_line(&line, on_event)?;
+        }
+        if state.stop.is_none() {
+            return Err(Error::BadResponse("incomplete Anthropic stream".into()));
         }
         Ok(state.finish())
     }
@@ -1390,6 +1434,25 @@ impl OllamaProvider {
             .unwrap_or_default()
     }
 
+    fn parse_response(&self, v: &Value) -> Result<AiResponse> {
+        if !v["message"].is_object() || v["done"] == false {
+            return Err(Error::BadResponse("incomplete Ollama response".into()));
+        }
+        let msg = &v["message"];
+        let tool_calls = self.parse_tool_calls(msg);
+        let stop = match v["done_reason"].as_str() {
+            Some("length") => StopReason::Length,
+            _ if tool_calls.is_empty() => StopReason::End,
+            _ => StopReason::ToolUse,
+        };
+        Ok(AiResponse {
+            content: msg["content"].as_str().unwrap_or_default().to_owned(),
+            stop,
+            tool_calls,
+            usage: parse_ollama_usage(v),
+        })
+    }
+
     async fn run_stream(
         &self,
         req: &AiRequest,
@@ -1406,6 +1469,13 @@ impl OllamaProvider {
         })
         .await?;
 
+        if is_json_content_type(res.headers()) {
+            let buf = read_body_bytes(&mut res).await?;
+            let parsed = self.parse_response(&serde_json::from_slice(&buf)?)?;
+            emit_delta(on_event, &parsed.content);
+            return Ok(parsed);
+        }
+
         let mut line_buf = LineBuffer::default();
         let mut content = String::new();
         let mut tool_calls = Vec::new();
@@ -1418,9 +1488,7 @@ impl OllamaProvider {
             if trimmed.is_empty() {
                 return Ok(false);
             }
-            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-                return Ok(false);
-            };
+            let v: Value = serde_json::from_str(trimmed)?;
             if let Some(err_msg) = v.get("error").and_then(Value::as_str) {
                 return Err(Error::BadResponse(err_msg.to_owned()));
             }
@@ -1461,11 +1529,7 @@ impl OllamaProvider {
             let _ = handle_line(&line)?;
         }
 
-        let stop = stop.unwrap_or(if tool_calls.is_empty() {
-            StopReason::End
-        } else {
-            StopReason::ToolUse
-        });
+        let stop = stop.ok_or_else(|| Error::BadResponse("incomplete Ollama stream".into()))?;
         Ok(AiResponse {
             content,
             tool_calls,
@@ -1484,19 +1548,7 @@ impl AiProvider for OllamaProvider {
             .map_err(|_| Error::Url(self.base.to_string()))?;
         let body = self.body(&req);
         let v = send_with_retry("ollama", None, || self.http.post(url.clone()).json(&body)).await?;
-        let msg = &v["message"];
-        let tool_calls = self.parse_tool_calls(msg);
-        let stop = match v["done_reason"].as_str() {
-            Some("length") => StopReason::Length,
-            _ if tool_calls.is_empty() => StopReason::End,
-            _ => StopReason::ToolUse,
-        };
-        Ok(AiResponse {
-            content: msg["content"].as_str().unwrap_or_default().to_owned(),
-            stop,
-            tool_calls,
-            usage: parse_ollama_usage(&v),
-        })
+        self.parse_response(&v)
     }
 
     async fn complete_stream(

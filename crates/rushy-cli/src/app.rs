@@ -393,8 +393,11 @@ impl App {
     }
 
     fn open_history(&mut self) -> Result<()> {
+        const MAX_HISTORY_ENTRIES: usize = 50_000;
         let source = KeySource::from_mode(&self.cfg.history.key_source, KEYRING_SERVICE)?;
-        self.history = Some(HistoryStore::open(&self.paths.history_db(), &source)?);
+        let mut store = HistoryStore::open(&self.paths.history_db(), &source)?;
+        let _ = store.prune_older_than(MAX_HISTORY_ENTRIES);
+        self.history = Some(store);
         Ok(())
     }
 
@@ -726,6 +729,7 @@ impl App {
     }
 
     fn build_ai_runtime(&self, cfg: AiConfig) -> Result<AiRuntime> {
+        cfg.validate()?;
         let lookup = |name: &str| {
             self.shell
                 .state()
@@ -735,10 +739,8 @@ impl App {
         };
         let provider: Arc<dyn AiProvider> =
             Arc::from(rushy_ai::from_config_with_env(&cfg, None, &lookup)?);
-        let review_provider = rushy_ai::review_provider_from_config_with_env(&cfg, &lookup)
-            .ok()
-            .flatten()
-            .map(Arc::from);
+        let review_provider =
+            rushy_ai::review_provider_from_config_with_env(&cfg, &lookup)?.map(Arc::from);
         Ok(AiRuntime {
             cfg,
             provider,

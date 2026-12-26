@@ -72,41 +72,123 @@ impl Context {
     #[must_use]
     pub fn render(&self, max_tokens: u32) -> String {
         const TRUNC_MARKER: &str = "\n[context truncated]\n";
-        let mut out = String::new();
-        let _ = writeln!(out, "OS: {}", self.os);
-        let _ = writeln!(out, "Working directory: {}", self.cwd);
-        if let Some(s) = &self.shell {
-            let _ = writeln!(
-                out,
-                "$SHELL: {s} (commands run in xsh, supporting pipelines |/|&, redirection >/>>/</2>&1, &&/||/;, loops for/while/until, if/case, functions, subshells (...), $(...), <(...), arrays, and $VAR/${{VAR}})"
-            );
-        }
-        if !self.bundles.is_empty() {
-            let _ = writeln!(out, "Active bundles: {}", self.bundles.join(", "));
-        }
-        if !self.listing.is_empty() {
-            let _ = writeln!(out, "Directory listing:\n  {}", self.listing.join("\n  "));
-        }
-        if !self.history.is_empty() {
-            let redacted: Vec<String> = self.history.iter().map(|h| redact_secrets(h)).collect();
-            let _ = writeln!(out, "Recent commands:\n  {}", redacted.join("\n  "));
-        }
         let budget = usize::try_from(max_tokens)
             .unwrap_or(usize::MAX)
             .saturating_mul(4);
+        let clean = |value: &str| redact_secrets(value).replace(char::is_control, " ");
+        let mut out = String::new();
+        let _ = writeln!(out, "OS: {}", clean(&self.os));
+        let _ = writeln!(out, "Working directory: {}", clean(&self.cwd));
+        if let Some(s) = &self.shell {
+            let _ = writeln!(out, "$SHELL: {} (commands run in xsh)", clean(s));
+        }
+        if !self.bundles.is_empty() {
+            let _ = writeln!(out, "Active bundles: {}", clean(&self.bundles.join(", ")));
+        }
+        if !self.history.is_empty() {
+            out.push_str("Recent commands (newest first):\n");
+            for command in self.history.iter().rev() {
+                if out.len() > budget {
+                    break;
+                }
+                let _ = writeln!(out, "  {}", clean(command));
+            }
+        }
+        if !self.listing.is_empty() && out.len() <= budget {
+            out.push_str("Directory listing:\n");
+            for entry in &self.listing {
+                let _ = writeln!(out, "  {}", clean(entry));
+                if out.len() > budget {
+                    break;
+                }
+            }
+        }
         if out.len() > budget {
             let mut end = budget.saturating_sub(TRUNC_MARKER.len());
             while end > 0 && !out.is_char_boundary(end) {
                 end -= 1;
             }
             out.truncate(end);
-            out.push_str(TRUNC_MARKER);
+            if budget >= TRUNC_MARKER.len() {
+                out.push_str(TRUNC_MARKER);
+            }
         }
         out
     }
 }
 
 const REDACTED: &str = "[REDACTED]";
+
+/// Strips ANSI CSI, OSC, and simple ESC sequences from terminal output so
+/// color codes and shell-integration markers do not waste tokens or confuse
+/// models.
+#[must_use]
+pub fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if let Some(&next) = bytes.get(i + 1) {
+                match next {
+                    b'[' => {
+                        // CSI: ESC [ ... final byte in 0x40..=0x7E
+                        i += 2;
+                        while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    b']' => {
+                        // OSC: ESC ] ... terminated by BEL (0x07) or ST (ESC \)
+                        i += 2;
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    b'P' | b'X' | b'^' | b'_' => {
+                        // DCS / SOS / PM / APC terminated by ST (ESC \)
+                        i += 2;
+                        while i < bytes.len() {
+                            if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    _ => {
+                        // Two-byte escape sequence.
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
 
 fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')

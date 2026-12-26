@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -370,9 +370,21 @@ pub fn to_line(theme: &Theme, pieces: &[Piece]) -> Line<'static> {
 }
 
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(1);
+const GIT_DIRTY_CACHE_TTL: Duration = Duration::from_secs(2);
+const MAX_GIT_CACHE_ENTRIES: usize = 64;
 const VERSION_TIMEOUT: Duration = Duration::from_secs(3);
 const VERSION_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_VERSION_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone)]
+struct CachedGitDirty {
+    marker: String,
+    index_mtime: Option<SystemTime>,
+    checked_at: Instant,
+}
+
+static GIT_DIRTY_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedGitDirty>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone)]
 struct CachedVersion {
@@ -471,7 +483,7 @@ fn cached_tool_version(
     Some(version)
 }
 
-fn git_branch(cwd: &Path) -> Option<String> {
+fn git_dir_and_branch(cwd: &Path) -> Option<(PathBuf, String)> {
     let dot_git = cwd
         .ancestors()
         .map(|d| d.join(".git"))
@@ -485,10 +497,49 @@ fn git_branch(cwd: &Path) -> Option<String> {
     };
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
-    Some(match head.strip_prefix("ref: refs/heads/") {
+    let branch = match head.strip_prefix("ref: refs/heads/") {
         Some(branch) => branch.to_owned(),
         None => head.chars().take(7).collect(),
-    })
+    };
+    Some((git_dir, branch))
+}
+
+fn cached_git_dirty(git_dir: &Path, cwd: &Path, path_env: &str) -> String {
+    let index_mtime = std::fs::metadata(git_dir.join("index"))
+        .ok()
+        .and_then(|m| m.modified().ok());
+    if let Ok(guard) = GIT_DIRTY_CACHE.lock()
+        && let Some(entry) = guard.get(git_dir)
+        && entry.checked_at.elapsed() < GIT_DIRTY_CACHE_TTL
+        && entry.index_mtime == index_mtime
+    {
+        return entry.marker.clone();
+    }
+    let marker = match run_with_timeout(
+        "git",
+        &["--no-optional-locks", "status", "--porcelain"],
+        cwd,
+        path_env,
+        GIT_STATUS_TIMEOUT,
+    ) {
+        Some(out) if !out.is_empty() => "*".to_owned(),
+        Some(_) => String::new(),
+        None => "?".to_owned(),
+    };
+    if let Ok(mut guard) = GIT_DIRTY_CACHE.lock() {
+        if guard.len() >= MAX_GIT_CACHE_ENTRIES && !guard.contains_key(git_dir) {
+            guard.clear();
+        }
+        guard.insert(
+            git_dir.to_path_buf(),
+            CachedGitDirty {
+                marker: marker.clone(),
+                index_mtime,
+                checked_at: Instant::now(),
+            },
+        );
+    }
+    marker
 }
 
 /// Placeholder values for the built-in segments `git`, `node`, and `python`,
@@ -507,18 +558,11 @@ pub fn segment_values_with_path(
     let mut v = BTreeMap::new();
     match name {
         "git" => {
-            v.insert("branch".to_owned(), git_branch(cwd)?);
-            let dirty = run_with_timeout(
-                "git",
-                &["--no-optional-locks", "status", "--porcelain"],
-                cwd,
-                path_env,
-                GIT_STATUS_TIMEOUT,
-            )
-            .is_some_and(|s| !s.is_empty());
+            let (git_dir, branch) = git_dir_and_branch(cwd)?;
+            v.insert("branch".to_owned(), branch);
             v.insert(
                 "dirty".to_owned(),
-                if dirty { "*".into() } else { String::new() },
+                cached_git_dirty(&git_dir, cwd, path_env),
             );
         }
         "node" => {

@@ -4,9 +4,10 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::assistant::{Assistant, run_command_tool};
-use crate::context::{Context, redact_secrets};
+use crate::context::{Context, redact_secrets, strip_ansi};
 use crate::provider::{
-    AiProvider, AiRequest, AiResponse, ChatMessage, Role, StreamEvent, TokenUsage, tail,
+    AiProvider, AiRequest, AiResponse, ChatMessage, Role, StopReason, StreamEvent, TokenUsage,
+    ToolSpec, tail,
 };
 use crate::safety::Verdict;
 use crate::{Error, Result, prompts};
@@ -93,6 +94,24 @@ pub trait AgentHost: Send {
     fn stopped(&self) -> bool {
         false
     }
+    /// Extra tools beyond `run_command` (for example, workspace file tools).
+    fn extra_tools(&self) -> Vec<ToolSpec> {
+        Vec::new()
+    }
+    /// Executes a non-`run_command` tool call, returning `None` if unknown.
+    async fn run_tool(
+        &mut self,
+        _step: usize,
+        _name: &str,
+        _args: &serde_json::Value,
+    ) -> Option<String> {
+        None
+    }
+    /// Optional dynamic shell state (current directory, git branch) refreshed
+    /// before each subsequent turn so the model does not see stale state.
+    fn refresh_context(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Why the agent stopped.
@@ -141,8 +160,8 @@ pub struct AgentError {
 const TRUNCATED_OUTPUT: &str = "[older tool output truncated to fit context window]";
 
 fn render(out: &CommandOutput) -> String {
-    let stdout = redact_secrets(&out.stdout);
-    let stderr = redact_secrets(&out.stderr);
+    let stdout = redact_secrets(&strip_ansi(&out.stdout));
+    let stderr = redact_secrets(&strip_ansi(&out.stderr));
     format!(
         "exit status: {}\nstdout:\n{}\nstderr:\n{}",
         out.status,
@@ -157,10 +176,10 @@ fn message_bytes(m: &ChatMessage) -> usize {
         .iter()
         .map(|c| c.id.len() + c.name.len() + c.arguments.to_string().len())
         .sum();
-    m.content.len() + calls
+    m.content.len() + calls + m.tool_call_id.as_ref().map_or(0, String::len)
 }
 
-fn prune_messages(messages: &mut [ChatMessage], max_context_tokens: u32) {
+fn prune_messages(messages: &mut Vec<ChatMessage>, max_context_tokens: u32) {
     let budget = usize::try_from(max_context_tokens)
         .unwrap_or(usize::MAX)
         .saturating_mul(4);
@@ -173,21 +192,49 @@ fn prune_messages(messages: &mut [ChatMessage], max_context_tokens: u32) {
         if total <= budget {
             break;
         }
-        if m.role == Role::Tool && Some(idx) != last_tool && m.content != TRUNCATED_OUTPUT {
+        if m.role == Role::Tool
+            && Some(idx) != last_tool
+            && m.content.len() > TRUNCATED_OUTPUT.len()
+        {
             let old = m.content.len();
             TRUNCATED_OUTPUT.clone_into(&mut m.content);
             total = total.saturating_sub(old).saturating_add(m.content.len());
         }
     }
-    if total > budget
-        && let Some(idx) = last_tool
-        && let Some(m) = messages.get_mut(idx)
-    {
-        let excess = total - budget;
-        let keep = m.content.len().saturating_sub(excess).max(256);
-        if keep < m.content.len() {
-            m.content = format!("[truncated]\n{}", tail(&m.content, keep));
+    if total <= budget {
+        return;
+    }
+    let mut turns = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m.role == Role::Assistant).then_some(i));
+    if let Some(first) = turns.next() {
+        let mut end = first;
+        for next in turns {
+            total = total.saturating_sub(messages[end..next].iter().map(message_bytes).sum());
+            end = next;
+            if total <= budget {
+                break;
+            }
         }
+        messages.drain(first..end);
+    }
+    if total > budget
+        && let Some(m) = messages.last_mut().filter(|m| m.role == Role::Tool)
+    {
+        let status = m
+            .content
+            .lines()
+            .next()
+            .filter(|line| line.starts_with("exit status: "))
+            .unwrap_or_default();
+        let prefix = format!("{status}\n[truncated]\n");
+        let keep = m
+            .content
+            .len()
+            .saturating_sub(total - budget)
+            .saturating_sub(prefix.len());
+        m.content = format!("{prefix}{}", tail(&m.content, keep));
     }
 }
 
@@ -202,31 +249,40 @@ fn emit_stream_event(host: &mut dyn AgentHost, ev: StreamEvent) {
 
 async fn complete_streaming_turn(
     provider: &dyn AiProvider,
-    req: AiRequest,
+    mut req: AiRequest,
     host: &mut dyn AgentHost,
 ) -> Result<AiResponse> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let fut = provider.complete_events(req, Some(tx));
-    tokio::pin!(fut);
-    let res = loop {
-        tokio::select! {
-            biased;
-            maybe_ev = rx.recv() => {
-                if let Some(ev) = maybe_ev {
-                    emit_stream_event(host, ev);
-                } else {
-                    break fut.await;
+    let mut attempt = 0;
+    loop {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let fut = provider.complete_events(req.clone(), Some(tx));
+        tokio::pin!(fut);
+        let res = loop {
+            tokio::select! {
+                biased;
+                maybe_ev = rx.recv() => {
+                    if let Some(ev) = maybe_ev {
+                        emit_stream_event(host, ev);
+                    } else {
+                        break fut.await;
+                    }
+                }
+                res = &mut fut => {
+                    break res;
                 }
             }
-            res = &mut fut => {
-                break res;
-            }
+        };
+        while let Ok(ev) = rx.try_recv() {
+            emit_stream_event(host, ev);
         }
-    };
-    while let Ok(ev) = rx.try_recv() {
-        emit_stream_event(host, ev);
+        let resp = res?;
+        if resp.stop == StopReason::Length && attempt == 0 {
+            attempt += 1;
+            req.max_tokens = req.max_tokens.saturating_mul(2).clamp(4_096, 16_384);
+            continue;
+        }
+        return resp.require_complete();
     }
-    res
 }
 
 /// Runs the agent loop for `goal`, up to [`MAX_STEPS`] tool calls.
@@ -276,13 +332,16 @@ async fn execute_tool_call(
     call: &crate::provider::ToolCall,
     usage: &mut TokenUsage,
 ) -> CallOutcome {
+    if call.name != "run_command" {
+        return match host.run_tool(step, &call.name, &call.arguments).await {
+            Some(reply) => CallOutcome::Reply(redact_secrets(&strip_ansi(&reply))),
+            None => CallOutcome::Reply(format!("error: unknown tool `{}`", call.name)),
+        };
+    }
     let command = call.arguments["command"].as_str().unwrap_or_default();
     let reason = call.arguments["reason"].as_str().unwrap_or_default();
-    if call.name != "run_command" || command.trim().is_empty() {
-        return CallOutcome::Reply(format!(
-            "error: unknown tool `{}` or empty command",
-            call.name
-        ));
+    if command.trim().is_empty() {
+        return CallOutcome::Reply("error: empty command".into());
     }
     let rules = assistant.check_rules(command);
     let verdict = if !rules.is_allowed() || !assistant.needs_llm_review(command) {
@@ -340,13 +399,23 @@ pub async fn run_limited_with_partial(
         ctx,
         vec![ChatMessage::user(redact_secrets(goal))],
     );
+    req.max_tokens = req.max_tokens.max(4_096);
     req.tools = vec![run_command_tool()];
+    req.tools.extend(host.extra_tools());
     let mut steps = 0;
     let mut usage = TokenUsage::default();
     loop {
         host.event(StepEvent::Thinking);
-        prune_messages(&mut req.messages, assistant.settings().max_context_tokens);
-        let res = match complete_streaming_turn(assistant.provider(), req.clone(), host).await {
+        let mut turn = req.clone();
+        if steps > 0
+            && let Some(fresh) = host.refresh_context()
+            && let Some(sys) = turn.messages.first_mut().filter(|m| m.role == Role::System)
+        {
+            sys.content.push_str("\n\n# Updated shell state\n");
+            sys.content.push_str(&redact_secrets(&fresh));
+        }
+        prune_messages(&mut turn.messages, assistant.settings().max_context_tokens);
+        let res = match complete_streaming_turn(assistant.provider(), turn, host).await {
             Ok(res) => res,
             Err(source) => {
                 return Err(AgentError {

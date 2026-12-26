@@ -184,6 +184,17 @@ pub struct AiResponse {
     pub usage: Option<TokenUsage>,
 }
 
+impl AiResponse {
+    pub(crate) fn require_complete(self) -> Result<Self> {
+        if self.stop == StopReason::Length {
+            return Err(crate::Error::BadResponse(
+                "model reached its output limit before finishing".into(),
+            ));
+        }
+        Ok(self)
+    }
+}
+
 /// A chat model backend.
 #[async_trait]
 pub trait AiProvider: Send + Sync {

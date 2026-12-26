@@ -415,7 +415,7 @@ pub fn read_file(root: &Path, args: &Value) -> Result<String> {
     if total == 0 {
         out.push_str("(empty file)");
     }
-    Ok(cap(out))
+    Ok(cap(rushy_ai::redact_secrets(&out)))
 }
 
 /// The target of a write: its path, and a short text for the approval card.

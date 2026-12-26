@@ -20,6 +20,14 @@ pub struct Cli {
     #[arg(short = 'c', value_name = "COMMAND")]
     pub command: Option<String>,
 
+    /// Start as a login shell (runs rc/profile import and `init.xsh`).
+    #[arg(short = 'l', long)]
+    pub login: bool,
+
+    /// Start in interactive mode.
+    #[arg(short = 'i', long)]
+    pub interactive: bool,
+
     /// Print each command before it runs (`set -x`).
     #[arg(short = 'x')]
     pub xtrace: bool,

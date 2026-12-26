@@ -45,32 +45,88 @@ pub fn set_title(title: &str) {
     emit(&format!("\x1b]0;{}\x07", clean(title)));
 }
 
-/// Before the prompt: report the directory, set the title, and mark the prompt.
-pub fn prompt_start(cwd: &Path, host: &str) {
+/// Whether `xsh` is running inside the VS Code integrated terminal.
+#[must_use]
+pub fn is_vscode() -> bool {
+    std::env::var("TERM_PROGRAM").is_ok_and(|v| v.eq_ignore_ascii_case("vscode"))
+}
+
+/// Escapes a value for VS Code `OSC 633` (`E` command line and `P` properties).
+fn osc633_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ';' => out.push_str("\\x3b"),
+            '\n' => out.push_str("\\x0a"),
+            '\r' => out.push_str("\\x0d"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_prompt_start(cwd: &Path, host: &str, vscode: bool) -> String {
     let dir = cwd.to_string_lossy();
     let name = cwd
         .file_name()
         .map_or_else(|| dir.to_string(), |n| n.to_string_lossy().into_owned());
-    emit(&format!(
-        "\x1b]7;file://{}{}\x07\x1b]0;xsh: {}\x07\x1b]133;A\x07",
-        clean(host),
-        encode(&dir),
-        clean(&name)
-    ));
+    // Reedline emits the `133;A` / `633;A` prompt-start marker itself.
+    if vscode {
+        format!(
+            "\x1b]7;file://{}{}\x07\x1b]633;P;Cwd={}\x07\x1b]0;xsh: {}\x07",
+            clean(host),
+            encode(&dir),
+            osc633_escape(&dir),
+            clean(&name),
+        )
+    } else {
+        format!(
+            "\x1b]7;file://{}{}\x07\x1b]0;xsh: {}\x07",
+            clean(host),
+            encode(&dir),
+            clean(&name),
+        )
+    }
 }
 
-/// After the line is submitted: title shows the command; output starts.
-pub fn command_start(line: &str) {
+fn format_command_start(line: &str, vscode: bool) -> String {
     let first: String = clean(line.lines().next().unwrap_or_default())
         .chars()
         .take(60)
         .collect();
-    emit(&format!("\x1b]0;{first}\x07\x1b]133;C\x07"));
+    if vscode {
+        format!(
+            "\x1b]0;{first}\x07\x1b]633;E;{}\x07\x1b]633;C\x07",
+            osc633_escape(line),
+        )
+    } else {
+        format!("\x1b]0;{first}\x07\x1b]133;C\x07")
+    }
+}
+
+fn format_command_end(status: i32, vscode: bool) -> String {
+    if vscode {
+        format!("\x1b]633;D;{status}\x07")
+    } else {
+        format!("\x1b]133;D;{status}\x07")
+    }
+}
+
+/// Before the prompt: report the directory and set the title.
+pub fn prompt_start(cwd: &Path, host: &str) {
+    emit(&format_prompt_start(cwd, host, is_vscode()));
+}
+
+/// After the line is submitted: title shows the command; output starts.
+pub fn command_start(line: &str) {
+    emit(&format_command_start(line, is_vscode()));
 }
 
 /// When the command ends, with its exit status.
 pub fn command_end(status: i32) {
-    emit(&format!("\x1b]133;D;{status}\x07"));
+    emit(&format_command_end(status, is_vscode()));
 }
 
 fn progress_seq(state: u8, pct: u8) -> String {
@@ -218,5 +274,25 @@ mod tests {
         assert!(styled_err.contains('✗') && styled_err.contains("failed (1)"));
         assert_eq!(SYNC_START, "\x1b[?2026h");
         assert_eq!(SYNC_END, "\x1b[?2026l");
+    }
+
+    #[test]
+    fn osc633_and_osc133_markers_format_cleanly() {
+        let p = Path::new("/tmp/a;b");
+        let vsc_prompt = format_prompt_start(p, "mac", true);
+        assert!(vsc_prompt.contains("\x1b]633;P;Cwd=/tmp/a\\x3bb\x07"));
+        assert!(!vsc_prompt.contains("133;A") && !vsc_prompt.contains("633;A"));
+
+        let std_prompt = format_prompt_start(p, "mac", false);
+        assert!(!std_prompt.contains("633;"));
+        assert!(!std_prompt.contains("133;A"));
+
+        let vsc_cmd = format_command_start("echo a; echo b", true);
+        assert!(vsc_cmd.contains("\x1b]633;E;echo a\\x3b echo b\x07\x1b]633;C\x07"));
+        assert_eq!(format_command_end(0, true), "\x1b]633;D;0\x07");
+
+        let std_cmd = format_command_start("ls", false);
+        assert!(std_cmd.ends_with("\x1b]133;C\x07"));
+        assert_eq!(format_command_end(2, false), "\x1b]133;D;2\x07");
     }
 }

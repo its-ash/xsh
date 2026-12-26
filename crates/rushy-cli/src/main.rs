@@ -292,35 +292,54 @@ const KNOWN_SUBS: &[&str] = &[
 fn try_parse_fast() -> Option<Cli> {
     let mut it = std::env::args_os();
     let _prog = it.next()?;
-    let (mut norc, mut xtrace, mut errexit, mut noexec) = (false, false, false, false);
+    let (mut norc, mut xtrace, mut errexit, mut noexec, mut login, mut interactive) =
+        (false, false, false, false, false, false);
     while let Some(arg) = it.next() {
         match arg.to_str()? {
             "--norc" => norc = true,
-            "-x" => xtrace = true,
-            "-e" => errexit = true,
-            "-n" => noexec = true,
-            "-c" => {
-                let command = Some(it.next()?.into_string().ok()?);
-                let script = it.next().map(std::path::PathBuf::from);
-                let mut args = Vec::new();
-                if script.is_some() {
-                    for rest in it {
-                        args.push(rest.into_string().ok()?);
+            "--login" => login = true,
+            "--interactive" => interactive = true,
+            s if s.starts_with('-') && !s.starts_with("--") && s.len() > 1 => {
+                let mut take_cmd = false;
+                for ch in s[1..].chars() {
+                    if take_cmd {
+                        return None;
+                    }
+                    match ch {
+                        'x' => xtrace = true,
+                        'e' => errexit = true,
+                        'n' => noexec = true,
+                        'l' => login = true,
+                        'i' => interactive = true,
+                        'c' => take_cmd = true,
+                        _ => return None,
                     }
                 }
-                return Some(Cli {
-                    command,
-                    xtrace,
-                    errexit,
-                    noexec,
-                    norc,
-                    script,
-                    args,
-                    theme: None,
-                    screen_reader: false,
-                    no_color: false,
-                    sub: None,
-                });
+                if take_cmd {
+                    let command = Some(it.next()?.into_string().ok()?);
+                    let script = it.next().map(std::path::PathBuf::from);
+                    let mut args = Vec::new();
+                    if script.is_some() {
+                        for rest in it {
+                            args.push(rest.into_string().ok()?);
+                        }
+                    }
+                    return Some(Cli {
+                        command,
+                        login,
+                        interactive,
+                        xtrace,
+                        errexit,
+                        noexec,
+                        norc,
+                        script,
+                        args,
+                        theme: None,
+                        screen_reader: false,
+                        no_color: false,
+                        sub: None,
+                    });
+                }
             }
             s if s.starts_with('-') || KNOWN_SUBS.contains(&s) => return None,
             script_str => {
@@ -331,6 +350,8 @@ fn try_parse_fast() -> Option<Cli> {
                 }
                 return Some(Cli {
                     command: None,
+                    login,
+                    interactive,
                     xtrace,
                     errexit,
                     noexec,
@@ -421,10 +442,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     };
     // The agent pane runs commands as an interactive shell would (job control).
     let shell_sub = matches!(cli.sub, None | Some(Sub::App(AppCmd::AgentRunner { .. })));
-    let interactive = cli.command.is_none()
-        && shell_sub
-        && cli.script.is_none()
-        && std::io::stdin().is_terminal();
+    let login = cli.login
+        || std::env::args_os()
+            .next()
+            .and_then(|a| a.to_str().map(|s| s.starts_with('-')))
+            .unwrap_or(false);
+    let interactive = cli.interactive
+        || (cli.command.is_none()
+            && shell_sub
+            && cli.script.is_none()
+            && std::io::stdin().is_terminal());
     let need_theme = interactive
         || matches!(
             cli.sub,
@@ -452,6 +479,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     };
     let mut app = App::load(overrides, interactive, need_theme, load_bundles)?;
     app.shell.state_mut().set_interactive(interactive);
+    if interactive && app.shell.state().var("COLORTERM").is_none() {
+        let state = app.shell.state_mut();
+        state.set_var("COLORTERM", "truecolor");
+        state.set_exported("COLORTERM", true);
+    }
     for (on, name) in [
         (cli.xtrace, "xtrace"),
         (cli.errexit, "errexit"),
@@ -465,10 +497,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             );
         }
     }
-    if interactive && !cli.norc {
+    if (interactive || login) && !cli.norc {
         run_rc(&mut app).await;
-        let startup_hooks = app.refresh_effects();
-        app.run_hooks(startup_hooks).await;
+        if interactive {
+            let startup_hooks = app.refresh_effects();
+            app.run_hooks(startup_hooks).await;
+        }
     }
     let status = if let Some(line) = cli.command {
         if !cli.norc {

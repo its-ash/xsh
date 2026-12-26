@@ -150,6 +150,12 @@ impl Config {
                 "terminal.scroll_speed must be greater than 0".to_owned(),
             ));
         }
+        if self.terminal.scrollback > 50_000 {
+            return Err(Error::Extract(format!(
+                "terminal.scrollback must be at most 50000, got {}",
+                self.terminal.scrollback
+            )));
+        }
         Ok(())
     }
 
@@ -570,7 +576,7 @@ impl Default for KeysConfig {
             find_next: k("cmd+g"),
             find_previous: k("cmd+shift+g"),
             clear_scrollback: k("cmd+k"),
-            reset: k("cmd+shift+r"),
+            reset: k("cmd+alt+r"),
             font_bigger: k("cmd+="),
             font_smaller: k("cmd+-"),
             font_reset: k("cmd+0"),
@@ -876,7 +882,7 @@ impl Loader {
         self
     }
 
-    /// Enables or disables the `XSH_*` environment layer.
+    /// Enables or disables the `XSH_*` and `NO_COLOR` environment layer.
     #[must_use]
     pub fn env(mut self, enabled: bool) -> Self {
         self.use_env = enabled;
@@ -921,7 +927,7 @@ impl Loader {
                 cfg.ui.no_color = nc;
             }
             cfg.validate()?;
-            if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+            if self.use_env && std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
                 cfg.ui.no_color = true;
             }
             return Ok(cfg);
@@ -952,7 +958,7 @@ impl Loader {
         }));
         let mut cfg: Config = fig.extract().map_err(|e| Error::Extract(e.to_string()))?;
         cfg.validate()?;
-        if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        if self.use_env && std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
             cfg.ui.no_color = true;
         }
         Ok(cfg)
